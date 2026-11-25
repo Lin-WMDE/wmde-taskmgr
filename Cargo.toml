@@ -1,6 +1,6 @@
 [package]
 name = "wmde-taskmgr"
-version = "1.11.1"
+version = "1.12.0"
 edition = "2024"
 rust-version = "1.93"
 license = "GPL-3.0-only"
@@ -80,6 +80,12 @@ iced_winit = { path = "../libcosmic/iced/winit" }
 # libcosmic's applet feature, and with it cosmic-panel-config by git.
 [patch."https://github.com/pop-os/cosmic-panel"]
 cosmic-panel-config = { path = "../wmde-panel/cosmic-panel-config" }
+
+# WMDE: every crate of this source comes from our bindings fork. cosmic-launch, which the
+# applets' libcosmic feature set brings in through wmde-sysmon, takes switcheroo-control-zbus
+# from it by git.
+[patch."https://github.com/pop-os/dbus-settings-bindings"]
+switcheroo-control-zbus = { path = "../wmde-dbus-settings-bindings/switcheroo-control" }
 
 # WMDE: the release profile every fork of the stack shares.
 #  - panic = "abort" drops .eh_frame and .gcc_except_table; catch_unwind stops catching,
