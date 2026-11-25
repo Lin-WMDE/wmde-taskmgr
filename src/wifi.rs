@@ -9,7 +9,7 @@
 
 use std::sync::OnceLock;
 
-use zbus::zvariant::OwnedObjectPath;
+use zbus::OwnedObjectPath;
 
 const NM_NAME: &str = "org.freedesktop.NetworkManager";
 const NM_PATH: &str = "/org/freedesktop/NetworkManager";
@@ -107,11 +107,8 @@ async fn uncached(
 ) -> Option<zbus::Proxy<'static>> {
     zbus::proxy::Builder::new(connection)
         .destination(NM_NAME)
-        .ok()?
         .path(path)
-        .ok()?
         .interface(interface)
-        .ok()?
         .cache_properties(zbus::proxy::CacheProperties::No)
         .build()
         .await

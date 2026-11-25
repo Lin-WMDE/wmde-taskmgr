@@ -6432,7 +6432,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "wmde-sysmon",
- "zbus 5.19.0",
+ "zbus 6.5.0",
 ]
 
 [[package]]
@@ -6615,7 +6615,6 @@ dependencies = [
  "rustix 1.1.6",
  "serde",
  "serde_repr",
- "tokio",
  "tracing",
  "uds_windows",
  "uuid",

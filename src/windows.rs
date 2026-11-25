@@ -65,14 +65,12 @@ pub fn subscription() -> impl Stream<Item = Event> {
         // Bound to the whole stream: dropping the connection drops the name, and the
         // compositor would start refusing us.
         let connection = match zbus::connection::Builder::session()
-            .and_then(|builder| builder.serve_at(OWN_PATH, Instance { tx: present_tx }))
-            .and_then(|builder| builder.name(OWN_NAME))
-            .map(zbus::connection::Builder::build)
+            .serve_at(OWN_PATH, Instance { tx: present_tx })
+            .name(OWN_NAME)
+            .build()
+            .await
         {
-            Ok(building) => match building.await {
-                Ok(connection) => connection,
-                Err(err) => return stall(&format!("cannot own {OWN_NAME}: {err}")).await,
-            },
+            Ok(connection) => connection,
             Err(err) => return stall(&format!("cannot own {OWN_NAME}: {err}")).await,
         };
 

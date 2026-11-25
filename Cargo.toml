@@ -14,7 +14,7 @@ libloading = "0.8"
 libc = "0.2"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-zbus = { version = "5.15.0", default-features = false, features = ["tokio"] }
+zbus = { version = "6.2.1", default-features = false, features = ["proxy", "service", "tokio"] }
 # A runtime for the single-instance check, which runs before the toolkit starts one.
 tokio = { version = "1", features = ["rt", "sync", "macros"] }
 

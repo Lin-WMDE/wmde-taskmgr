@@ -16,7 +16,7 @@ use std::collections::HashMap;
 
 use cosmic::iced::futures::{SinkExt, Stream, channel::mpsc};
 use cosmic::iced::stream;
-use zbus::zvariant::{OwnedObjectPath, OwnedValue};
+use zbus::{OwnedObjectPath, OwnedVariant};
 
 use crate::fl;
 
@@ -185,12 +185,12 @@ async fn changes(
 
     let rule = zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
-        .interface("org.freedesktop.DBus.Properties")?
-        .member("PropertiesChanged")?
-        .arg(0, SESSION_IFACE)?
-        .build();
+        .interface("org.freedesktop.DBus.Properties")
+        .member("PropertiesChanged")
+        .arg(0, SESSION_IFACE)
+        .build()?;
     Ok(
-        zbus::MessageStream::for_match_rule(rule, connection, Some(4))
+        zbus::MessageStream::for_match_rule(rule, connection, std::num::NonZeroUsize::new(4))
             .await?
             .boxed(),
     )
@@ -217,7 +217,7 @@ async fn list(connection: &zbus::Connection, manager: &zbus::Proxy<'_>) -> Vec<S
         else {
             continue;
         };
-        let props: HashMap<String, OwnedValue> =
+        let props: HashMap<String, OwnedVariant> =
             match properties.call("GetAll", &(SESSION_IFACE)).await {
                 Ok(props) => props,
                 // A session can end between the list and the read. That is ordinary here.
@@ -234,7 +234,7 @@ async fn list(connection: &zbus::Connection, manager: &zbus::Proxy<'_>) -> Vec<S
 }
 
 /// One session out of its properties, or nothing when it is not a login of a person.
-fn read(uid: u32, user: String, props: &HashMap<String, OwnedValue>) -> Option<Session> {
+fn read(uid: u32, user: String, props: &HashMap<String, OwnedVariant>) -> Option<Session> {
     if text(props, "Class") != CLASS_USER {
         return None;
     }
@@ -266,7 +266,7 @@ fn read(uid: u32, user: String, props: &HashMap<String, OwnedValue>) -> Option<S
     })
 }
 
-fn text(props: &HashMap<String, OwnedValue>, key: &str) -> String {
+fn text(props: &HashMap<String, OwnedVariant>, key: &str) -> String {
     props
         .get(key)
         .and_then(|value| value.downcast_ref::<&str>().ok())
@@ -274,13 +274,13 @@ fn text(props: &HashMap<String, OwnedValue>, key: &str) -> String {
         .to_owned()
 }
 
-fn number(props: &HashMap<String, OwnedValue>, key: &str) -> Option<u32> {
+fn number(props: &HashMap<String, OwnedVariant>, key: &str) -> Option<u32> {
     props
         .get(key)
         .and_then(|value| value.downcast_ref::<u32>().ok())
 }
 
-fn flag(props: &HashMap<String, OwnedValue>, key: &str) -> bool {
+fn flag(props: &HashMap<String, OwnedVariant>, key: &str) -> bool {
     props
         .get(key)
         .and_then(|value| value.downcast_ref::<bool>().ok())
@@ -297,15 +297,15 @@ async fn stall() {
 mod tests {
     use super::*;
 
-    fn props(pairs: &[(&str, OwnedValue)]) -> HashMap<String, OwnedValue> {
+    fn props(pairs: &[(&str, OwnedVariant)]) -> HashMap<String, OwnedVariant> {
         pairs
             .iter()
             .map(|(key, value)| ((*key).to_owned(), value.clone()))
             .collect()
     }
 
-    fn owned(value: &str) -> OwnedValue {
-        zbus::zvariant::Value::from(value).try_into().expect("owns")
+    fn owned(value: &str) -> OwnedVariant {
+        zbus::Variant::from(value).try_into().expect("owns")
     }
 
     #[test]
