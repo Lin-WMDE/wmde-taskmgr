@@ -395,10 +395,13 @@ fn parse_session(raw: &[u8]) -> Option<u32> {
 ///
 /// The line of the unified hierarchy reads
 /// `0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-wmde_files@Ab12Cd34.service`:
-/// an `app-*.service` right under the manager's `app.slice` is what `cosmic-launch` starts for
-/// the panel and the menu, and what systemd's XDG autostart units look like. A process may sit
-/// deeper, in a cgroup of the unit's own, and still belongs to the unit. The manager's own
-/// services - pipewire, the portals, dconf - are not `app-*` units and read as `None`.
+/// an `app-*.service` under the manager's `app.slice` is what `cosmic-launch` starts for the
+/// panel and the menu, and what systemd's XDG autostart units look like. systemd files a
+/// templated unit under a slice of its own first - `cosmic-launch` names them
+/// `app-<id>@<random>.service`, and they land in `app.slice/app-app\x2d<id>.slice/` - so `app-*`
+/// slices in between are skipped. A process may sit deeper, in a cgroup of the unit's own, and
+/// still belongs to the unit. The manager's own services - pipewire, the portals, dconf - are
+/// not `app-*` units and read as `None`.
 fn parse_app_unit(raw: &[u8]) -> Option<u32> {
     let text = std::str::from_utf8(raw).ok()?;
     let path = text.lines().find_map(|line| line.strip_prefix("0::"))?;
@@ -412,7 +415,7 @@ fn parse_app_unit(raw: &[u8]) -> Option<u32> {
     if parts.next()? != "app.slice" {
         return None;
     }
-    let unit = parts.next()?;
+    let unit = parts.find(|part| !(part.starts_with("app-") && part.ends_with(".slice")))?;
     (unit.starts_with("app-") && unit.ends_with(".service")).then_some(uid)
 }
 
@@ -650,6 +653,21 @@ mod tests {
                 "/user.slice/user-1000.slice/user@1000.service/app.slice/app-wmde_files@Ab12Cd34.service"
             ),
             Some(1000)
+        );
+        // The same start as it really lands: systemd puts the templated unit in a slice of its
+        // own (read off the test VM, Files started from the panel).
+        assert_eq!(
+            unit(
+                "/user.slice/user-1000.slice/user@1000.service/app.slice/app-app\\x2dfun.wmde.files.slice/app-fun.wmde.files@ANnuX0vC.service"
+            ),
+            Some(1000)
+        );
+        // A slice with nothing under it is not an application.
+        assert_eq!(
+            unit(
+                "/user.slice/user-1000.slice/user@1000.service/app.slice/app-app\\x2dfun.wmde.files.slice"
+            ),
+            None
         );
         // An XDG autostart entry, and a process in a cgroup of the unit's own.
         assert_eq!(
