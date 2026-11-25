@@ -11,6 +11,8 @@
 //! **audit session id**: PAM sets it at login, every child inherits it, and it is what
 //! `/proc/PID/sessionid` holds. The cgroup path names a session too, and lies: a program
 //! started from the desktop is placed under `user@1000.service`, not under its login's scope.
+//! The one thing the cgroup path does tell is that a process is a desktop application the
+//! user's service manager runs for the panel or the menu - see `crate::users::login_of`.
 
 use std::collections::HashMap;
 

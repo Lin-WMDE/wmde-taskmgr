@@ -53,6 +53,15 @@ pub struct Process {
     ///
     /// Read once, with the command line: a process keeps the session it was born into.
     pub session: Option<u32>,
+    /// The account whose service manager runs this process as a desktop application: a unit
+    /// `app-*.service` right under `user@UID.service/app.slice`, the way the panel's app list
+    /// and the start menu launch programs. `None` for everything else.
+    ///
+    /// Such a unit is a child of the user manager, not of the login, so its audit session id
+    /// is the manager's and names no login; this is what ties it back to the desktop - see
+    /// `crate::users::login_of`. Read once, with the command line: systemd starts the process
+    /// inside its unit, so the first walk that sees it already sees where it lives.
+    pub app_of: Option<u32>,
 
     pub threads: u32,
     /// Resident set, KiB. Counts a shared page once per process holding it, so the column
@@ -100,6 +109,7 @@ impl Process {
             name: name.into(),
             cmdline: format!("/usr/bin/{name}").into_boxed_str(),
             session: None,
+            app_of: None,
             threads: 1,
             rss: 0,
             data: 0,
@@ -121,6 +131,7 @@ pub struct Probe {
     buf_stat: Vec<u8>,
     buf_status: Vec<u8>,
     buf_session: Vec<u8>,
+    buf_cgroup: Vec<u8>,
     buf_io: Vec<u8>,
     buf_cmdline: Vec<u8>,
     path: String,
@@ -147,6 +158,9 @@ impl Probe {
             buf_status: Vec::with_capacity(2048),
             // A decimal number and a newline, never more.
             buf_session: Vec::with_capacity(16),
+            // One line on the unified hierarchy; a desktop application's path is about 90
+            // bytes.
+            buf_cgroup: Vec::with_capacity(256),
             buf_io: Vec::with_capacity(512),
             buf_cmdline: Vec::with_capacity(1024),
             path: String::with_capacity(64),
@@ -235,6 +249,9 @@ impl Probe {
             let session = read_into(&mut self.path, &mut self.buf_session, pid, "sessionid")
                 .then(|| parse_session(&self.buf_session))
                 .flatten();
+            let app_of = read_into(&mut self.path, &mut self.buf_cgroup, pid, "cgroup")
+                .then(|| parse_app_unit(&self.buf_cgroup))
+                .flatten();
             self.procs.insert(
                 pid,
                 Process {
@@ -245,6 +262,7 @@ impl Probe {
                     name,
                     cmdline,
                     session,
+                    app_of,
                     threads: 0,
                     rss: 0,
                     data: 0,
@@ -370,6 +388,32 @@ fn parse_session(raw: &[u8]) -> Option<u32> {
         Ok(u32::MAX) | Err(_) => None,
         Ok(id) => Some(id),
     }
+}
+
+/// The account whose user manager runs this process as a desktop application, out of
+/// `/proc/PID/cgroup`.
+///
+/// The line of the unified hierarchy reads
+/// `0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-wmde_files@Ab12Cd34.service`:
+/// an `app-*.service` right under the manager's `app.slice` is what `cosmic-launch` starts for
+/// the panel and the menu, and what systemd's XDG autostart units look like. A process may sit
+/// deeper, in a cgroup of the unit's own, and still belongs to the unit. The manager's own
+/// services - pipewire, the portals, dconf - are not `app-*` units and read as `None`.
+fn parse_app_unit(raw: &[u8]) -> Option<u32> {
+    let text = std::str::from_utf8(raw).ok()?;
+    let path = text.lines().find_map(|line| line.strip_prefix("0::"))?;
+    let mut parts = path.split('/');
+    let uid = parts.find_map(|part| {
+        part.strip_prefix("user@")?
+            .strip_suffix(".service")?
+            .parse::<u32>()
+            .ok()
+    })?;
+    if parts.next()? != "app.slice" {
+        return None;
+    }
+    let unit = parts.next()?;
+    (unit.starts_with("app-") && unit.ends_with(".service")).then_some(uid)
 }
 
 fn parse_stat(raw: &[u8]) -> Option<Stat<'_>> {
@@ -595,6 +639,51 @@ mod tests {
             "/usr/bin/foo --bar baz"
         );
         assert_eq!(&*parse_cmdline(b""), "");
+    }
+
+    #[test]
+    fn a_desktop_application_unit_names_its_account() {
+        let unit = |path: &str| parse_app_unit(format!("0::{path}\n").as_bytes());
+        // Started by the panel's app list or the menu through cosmic-launch.
+        assert_eq!(
+            unit(
+                "/user.slice/user-1000.slice/user@1000.service/app.slice/app-wmde_files@Ab12Cd34.service"
+            ),
+            Some(1000)
+        );
+        // An XDG autostart entry, and a process in a cgroup of the unit's own.
+        assert_eq!(
+            unit(
+                "/user.slice/user-1001.slice/user@1001.service/app.slice/app-nm\\x2dapplet@autostart.service"
+            ),
+            Some(1001)
+        );
+        assert_eq!(
+            unit(
+                "/user.slice/user-1000.slice/user@1000.service/app.slice/app-wmde_term@x.service/tab"
+            ),
+            Some(1000)
+        );
+        // The manager's own services, the manager itself, and a login's scope.
+        assert_eq!(
+            unit("/user.slice/user-1000.slice/user@1000.service/session.slice/pipewire.service"),
+            None
+        );
+        assert_eq!(
+            unit("/user.slice/user-1000.slice/user@1000.service/app.slice/dconf.service"),
+            None
+        );
+        assert_eq!(
+            unit("/user.slice/user-1000.slice/user@1000.service/init.scope"),
+            None
+        );
+        assert_eq!(unit("/user.slice/user-1000.slice/session-2.scope"), None);
+        assert_eq!(unit("/system.slice/sshd.service"), None);
+        // cgroup v1 alone has no line of the unified hierarchy.
+        assert_eq!(
+            parse_app_unit(b"1:name=systemd:/user.slice/user-1000.slice/user@1000.service/app.slice/app-x@y.service\n"),
+            None
+        );
     }
 
     #[test]

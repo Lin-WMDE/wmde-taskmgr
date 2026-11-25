@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use crate::fl;
 use crate::probe::Process;
 use crate::processes::{Column, Row};
-use crate::sessions::Session;
+use crate::sessions::{Kind, Session};
 
 /// Where regular accounts begin and end.
 ///
@@ -119,13 +119,11 @@ pub enum Whose {
 impl Whose {
     /// Whether a process belongs to what this names.
     ///
-    /// `logins` is the set of audit ids that logind still calls a login; a process whose
-    /// session is not among them counts as outside, wherever it came from.
+    /// `logins` is the set of audit ids that logind still calls a login; a process that
+    /// [`login_of`] does not tie to one of them counts as outside, wherever it came from.
     #[must_use]
     pub fn holds(self, p: &Process, logins: &[Session]) -> bool {
-        let login = p
-            .session
-            .filter(|id| logins.iter().any(|session| session.audit == *id));
+        let login = login_of(p, logins);
         match self {
             Self::Login(audit) => login == Some(audit),
             Self::Outside(uid) => login.is_none() && p.uid == uid,
@@ -133,11 +131,36 @@ impl Whose {
     }
 }
 
+/// The login a process belongs to, as the audit session id of one of `logins`.
+///
+/// Its own audit session id first: PAM set it at login and every child inherited it. A desktop
+/// application launched from the panel or the menu is the exception. It runs as a unit of the
+/// user's service manager (`Process::app_of`), inherits the manager's session id, which names
+/// no login, and would otherwise land in the background row although the person at the
+/// desktop opened it. It belongs to its account's graphical login. With two of those - both on
+/// the one manager, so nothing tells which one asked - the earliest takes it, and the row does
+/// not change from tick to tick; with none, the process stays outside.
+#[must_use]
+pub fn login_of(p: &Process, logins: &[Session]) -> Option<u32> {
+    if let Some(id) = p.session
+        && logins.iter().any(|session| session.audit == id)
+    {
+        return Some(id);
+    }
+    let uid = p.app_of?;
+    logins
+        .iter()
+        .filter(|session| session.uid == uid && session.kind == Kind::Desktop)
+        .map(|session| session.audit)
+        .min()
+}
+
 /// One row per login, heaviest first.
 ///
 /// A row is one login, not one account: five ssh connections under the same name are five
 /// people at five terminals. What a process belongs to is its audit session id, `p.session`,
-/// matched against the logins logind knows.
+/// matched against the logins logind knows, or the desktop login for an application the
+/// user's service manager runs - see [`login_of`].
 ///
 /// A login holds everything running inside it, whoever owns it. The session leader of an ssh
 /// login is `sshd` and belongs to root; of a graphical one, whatever started the session.
@@ -174,7 +197,7 @@ pub fn rows<'a>(
 
     let mut by_key: HashMap<Whose, Fold> = HashMap::new();
     for p in processes {
-        let key = match p.session.filter(|id| logins.contains_key(id)) {
+        let key = match login_of(p, sessions) {
             Some(audit) => Whose::Login(audit),
             None if range.holds(p.uid) || p.uid == current => Whose::Outside(p.uid),
             None => continue,
@@ -260,7 +283,6 @@ pub fn rows<'a>(
 mod tests {
     use super::*;
     use crate::probe::Probe;
-    use crate::sessions::Kind;
 
     fn login(audit: u32, uid: u32, kind: Kind, tty: &str) -> Session {
         Session {
@@ -384,6 +406,82 @@ mod tests {
         assert_eq!(rows.len(), 2, "the desktop and the background");
         let counts: Vec<usize> = rows.iter().map(|r| r.pids.len()).collect();
         assert!(counts.contains(&2) && counts.iter().sum::<usize>() == 4);
+    }
+
+    /// An application launched from the panel or the menu runs as a unit of the user's service
+    /// manager and carries the manager's audit session id, which names no login. The person at
+    /// the desktop opened it, so it belongs to the desktop login; the manager's own services
+    /// stay in the background row, and a login of its own still wins.
+    #[test]
+    fn an_app_launched_from_the_desktop_belongs_to_the_desktop_login() {
+        let sessions = vec![
+            login(10, 1000, Kind::Desktop, "tty1"),
+            ssh(20, 1000, "172.17.6.2", "pts/1"),
+            login(30, 1001, Kind::Console, "tty3"),
+        ];
+        let unit = |pid, uid, session| {
+            let mut p = process(pid, uid, session);
+            p.app_of = Some(uid);
+            p
+        };
+        // The user manager's own session, class `manager`, is 4: logind lists it as no login.
+        let files = unit(300, 1000, Some(4));
+        let pipewire = process(301, 1000, Some(4));
+        let shell = process(302, 1000, Some(20));
+        let inside_ssh = unit(303, 1000, Some(20));
+        // Another account with a text login only: its manager's apps have no desktop to go to.
+        let other = unit(304, 1001, Some(5));
+
+        assert_eq!(login_of(&files, &sessions), Some(10));
+        assert_eq!(
+            login_of(&pipewire, &sessions),
+            None,
+            "a service of the manager"
+        );
+        assert_eq!(login_of(&shell, &sessions), Some(20));
+        assert_eq!(
+            login_of(&inside_ssh, &sessions),
+            Some(20),
+            "its own login first"
+        );
+        assert_eq!(login_of(&other, &sessions), None, "no desktop of its own");
+
+        assert!(Whose::Login(10).holds(&files, &sessions));
+        assert!(!Whose::Outside(1000).holds(&files, &sessions));
+        assert!(Whose::Outside(1000).holds(&pipewire, &sessions));
+        assert!(Whose::Outside(1001).holds(&other, &sessions));
+
+        let procs = [files, pipewire, shell];
+        let rows = rows(
+            procs.iter(),
+            &sessions,
+            &Names(HashMap::new()),
+            Range::default(),
+            1000,
+        );
+        assert_eq!(
+            rows.len(),
+            3,
+            "the desktop, the ssh login and the background"
+        );
+        let desktop = rows
+            .iter()
+            .find(|r| r.whose() == Some(Whose::Login(10)))
+            .expect("a desktop row");
+        assert_eq!(desktop.pids, vec![300]);
+    }
+
+    /// Two graphical logins of one account share one service manager, so nothing says which of
+    /// them launched an application. It goes to the earlier one, the same one every tick.
+    #[test]
+    fn an_app_unit_goes_to_the_earliest_desktop_login() {
+        let sessions = vec![
+            login(12, 1000, Kind::Desktop, "tty2"),
+            login(10, 1000, Kind::Desktop, "tty1"),
+        ];
+        let mut files = process(300, 1000, Some(4));
+        files.app_of = Some(1000);
+        assert_eq!(login_of(&files, &sessions), Some(10));
     }
 
     /// The leader of an ssh login is `sshd` and belongs to root; of a graphical one, whatever
