@@ -33,6 +33,12 @@ const PROPERTIES_IFACE: &str = "org.freedesktop.DBus.Properties";
 /// arriving, and what runs under them belongs in the account's background row.
 const CLASS_USER: &str = "user";
 
+/// The PAM service the WMDE greeter opens the desktop session with. logind registers that
+/// session as `Type=tty` - the greeter hands over a session started on a VT, and no
+/// `XDG_SESSION_TYPE` reaches PAM - so the type alone calls the graphical login a console
+/// one. Whatever this service opens is the desktop.
+const SERVICE_GREETER: &str = "wmde-greeter";
+
 /// The state logind gives a session whose leader has gone: the person disconnected, and what
 /// they left running keeps the login registered until it exits. A daemon started inside an ssh
 /// session - `gpg-agent`, `ydotoold` - holds one open for as long as it runs, and a page about
@@ -254,7 +260,9 @@ fn read(uid: u32, user: String, props: &HashMap<String, OwnedVariant>) -> Option
             service: text(props, "Service"),
             host: text(props, "RemoteHost"),
         }
-    } else if matches!(text(props, "Type").as_str(), "wayland" | "x11" | "mir") {
+    } else if matches!(text(props, "Type").as_str(), "wayland" | "x11" | "mir")
+        || text(props, "Service") == SERVICE_GREETER
+    {
         Kind::Desktop
     } else {
         Kind::Console
@@ -350,6 +358,22 @@ mod tests {
         )
         .expect("a login");
         assert_eq!(desktop.kind, Kind::Desktop);
+
+        // The WMDE desktop as logind really registers it (read off the test VM): a tty
+        // type, but opened by the greeter.
+        let greeter = read(
+            1000,
+            "softer".into(),
+            &props(&[
+                ("Class", owned("user")),
+                ("Audit", 16u32.into()),
+                ("Type", owned("tty")),
+                ("TTY", owned("tty1")),
+                ("Service", owned("wmde-greeter")),
+            ]),
+        )
+        .expect("a login");
+        assert_eq!(greeter.kind, Kind::Desktop);
 
         let ssh = read(
             1000,
