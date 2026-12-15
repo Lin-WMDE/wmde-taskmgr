@@ -182,12 +182,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "anyhow"
-version = "1.0.104"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
-
-[[package]]
 name = "apply"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -952,19 +946,6 @@ dependencies = [
  "tracing",
  "which",
  "zbus 6.5.0",
-]
-
-[[package]]
-name = "cosmic-panel-config"
-version = "1.12.0"
-dependencies = [
- "anyhow",
- "cosmic-config",
- "serde",
- "smithay-client-toolkit",
- "tracing",
- "wayland-protocols-wlr",
- "xdg-shell-wrapper-config",
 ]
 
 [[package]]
@@ -2929,7 +2910,6 @@ dependencies = [
  "cosmic-config",
  "cosmic-freedesktop-icons",
  "cosmic-launch",
- "cosmic-panel-config",
  "cosmic-settings-daemon-zbus",
  "cosmic-theme",
  "css-color",
@@ -2956,7 +2936,6 @@ dependencies = [
  "log",
  "palette",
  "phf 0.14.0",
- "ron",
  "roxmltree 0.21.2",
  "rust-embed",
  "rustix 1.1.6",
@@ -6411,7 +6390,6 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 name = "wmde-sysmon"
 version = "1.0.15"
 dependencies = [
- "libcosmic",
  "tracing",
 ]
 
@@ -6485,14 +6463,6 @@ name = "xdg"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2fb433233f2df9344722454bc7e96465c9d03bff9d77c248f9e7523fe79585b5"
-
-[[package]]
-name = "xdg-shell-wrapper-config"
-version = "1.12.0"
-dependencies = [
- "serde",
- "wayland-protocols-wlr",
-]
 
 [[package]]
 name = "xkbcommon"

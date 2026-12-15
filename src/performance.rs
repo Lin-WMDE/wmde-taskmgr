@@ -15,7 +15,7 @@ use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{Alignment, Color, Length, Point, Rectangle, mouse};
 use cosmic::prelude::*;
 use cosmic::widget;
-use wmde_sysmon::graph::{Colors, Kind, LINE_DASH, Metrics, Ring, Strip, Style};
+use cosmic::wmde_graph::{Colors, Kind, LINE_DASH, Metrics, Ring, Strip, Style};
 use wmde_sysmon::probe::{DeviceRate, Probe, Sample, Sources};
 
 use crate::memory::Report;

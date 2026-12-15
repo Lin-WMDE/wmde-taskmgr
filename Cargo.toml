@@ -24,8 +24,8 @@ i18n-embed = { version = "0.16", features = ["fluent-system", "desktop-requester
 i18n-embed-fl = "0.10"
 rust-embed = "8.11.0"
 
-# Load sampling and the graph widget, shared with the panel's system monitor applet. Taken
-# by path across forks, the way wmde-term takes wmde-files.
+# Load sampling, shared with the panel's system monitor applet. Taken by path across forks,
+# the way wmde-term takes wmde-files. The graphs are libcosmic's cosmic::wmde_graph.
 wmde-sysmon = { path = "../wmde-applets/wmde-sysmon" }
 
 # The memory module report, written by the wmde-memory-devices collector and read by the
@@ -76,14 +76,8 @@ iced_wgpu = { path = "../libcosmic/iced/wgpu" }
 iced_widget = { path = "../libcosmic/iced/widget" }
 iced_winit = { path = "../libcosmic/iced/winit" }
 
-# WMDE: redirect the panel config crate to the local wmde-panel fork. wmde-sysmon brings
-# libcosmic's applet feature, and with it cosmic-panel-config by git.
-[patch."https://github.com/pop-os/cosmic-panel"]
-cosmic-panel-config = { path = "../wmde-panel/cosmic-panel-config" }
-
-# WMDE: every crate of this source comes from our bindings fork. cosmic-launch, which the
-# applets' libcosmic feature set brings in through wmde-sysmon, takes switcheroo-control-zbus
-# from it by git.
+# WMDE: every crate of this source comes from our bindings fork. cosmic-launch, which
+# libcosmic carries, takes switcheroo-control-zbus from it by git.
 [patch."https://github.com/pop-os/dbus-settings-bindings"]
 switcheroo-control-zbus = { path = "../wmde-dbus-settings-bindings/switcheroo-control" }
 
