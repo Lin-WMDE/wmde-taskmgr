@@ -88,6 +88,9 @@ pub enum Message {
     /// against the model built by that tick and name a different process - which, one press
     /// of "End task" later, is the wrong process killed.
     Select(u64, table::Entity),
+    /// The row right-clicked, under the same generation guard. Selects it, and makes it what
+    /// the context menu acts on.
+    Target(u64, table::Entity),
     /// The search box changed.
     Search(String),
     SearchClear,
@@ -98,11 +101,10 @@ pub enum Message {
     /// A tab in the title bar was picked.
     Tab(segmented_button::Entity),
     Sort(Column),
-    /// End the process the menu was opened over. Never the selected one: a right click
-    /// dropped by the generation guard would otherwise leave the previous row armed, and the
-    /// signal would go somewhere the user never pointed.
+    /// End the process the menu was opened over: [`App::target`], never a pid out of the menu
+    /// item. The menu is kept by its place in the widget tree, so once a tick has reordered
+    /// the rows its items belong to whatever row now stands there.
     EndTask {
-        pid: u32,
         force: bool,
     },
     DismissError,
@@ -160,6 +162,10 @@ pub struct App {
     generation: u64,
     /// Which row is selected, by an identity that survives a rebuild.
     selection: Option<Selection>,
+    /// The process the context menu was opened over. Set by every right click, and cleared
+    /// by one the generation guard drops: the menu that click opened is then over a row this
+    /// copy cannot name, and it must not fall back on an earlier one.
+    target: Option<Selection>,
     error: Option<String>,
     performance: Performance,
     /// Read once: an account added while the window is open is vanishingly rare, and
@@ -183,6 +189,15 @@ impl App {
             .active_data::<Page>()
             .copied()
             .unwrap_or(Page::Processes)
+    }
+
+    /// Selects a row of the current model; the generation has been checked by the caller.
+    fn select(&mut self, entity: table::Entity) {
+        self.table.activate(entity);
+        self.selection = self
+            .table
+            .item(entity)
+            .and_then(|row| Selection::of(row, &self.probe));
     }
 
     /// Rebuild the whole list from the last walk.
@@ -334,20 +349,15 @@ impl App {
             .on_item_left_click(move |entity| Message::Select(generation, entity))
             // Right click selects too, so the menu below always acts on the row it was
             // opened over rather than on whatever was selected before.
-            .on_item_right_click(move |entity| Message::Select(generation, entity))
+            .on_item_right_click(move |entity| Message::Target(generation, entity))
             .on_category_left_click(Message::Sort)
             .item_context(|row: &Row| {
-                let pid = *row.pids.first()?;
                 row.is_task().then(|| {
                     widget::menu::items(
                         &HashMap::new(),
                         vec![
-                            widget::menu::Item::Button(fl!("end-task"), None, Action::EndTask(pid)),
-                            widget::menu::Item::Button(
-                                fl!("kill-task"),
-                                None,
-                                Action::KillTask(pid),
-                            ),
+                            widget::menu::Item::Button(fl!("end-task"), None, Action::EndTask),
+                            widget::menu::Item::Button(fl!("kill-task"), None, Action::KillTask),
                         ],
                     )
                 })
@@ -427,6 +437,7 @@ impl cosmic::Application for App {
             table: table::Model::new(Column::ALL.to_vec()),
             generation: 0,
             selection: None,
+            target: None,
             error: None,
             performance: Performance::new(),
             user_names: Names::load(),
@@ -509,9 +520,14 @@ impl cosmic::Application for App {
             Message::Bus(Event::Windows(windows)) => self.windows = windows,
             Message::Sessions(sessions) => {
                 self.sessions = sessions;
+                // A login that has just arrived may have handed its session to a process the
+                // walk already knows - the login program itself.
+                self.probe.refresh_sessions();
                 // Straight away rather than at the next tick: a login that has just arrived
-                // is exactly what somebody is looking at the page to see.
+                // is exactly what somebody is looking at the page to see. The list follows,
+                // since a scope may have just lost its login.
                 self.rebuild_users();
+                self.rebuild();
             }
             Message::Bus(Event::Present) => {
                 if let Some(id) = self.core.main_window_id() {
@@ -522,11 +538,15 @@ impl cosmic::Application for App {
                 if generation != self.generation {
                     return Task::none();
                 }
-                self.table.activate(entity);
-                self.selection = self
-                    .table
-                    .item(entity)
-                    .and_then(|row| Selection::of(row, &self.probe));
+                self.select(entity);
+            }
+            Message::Target(generation, entity) => {
+                if generation != self.generation {
+                    self.target = None;
+                    return Task::none();
+                }
+                self.select(entity);
+                self.target = self.selection;
             }
             Message::Search(text) => {
                 self.search = text;
@@ -575,8 +595,19 @@ impl cosmic::Application for App {
                 };
                 self.rebuild();
             }
-            Message::EndTask { pid, force } => {
-                self.error = crate::processes::end(&[pid], force).err();
+            Message::EndTask { force } => {
+                // The start time is checked as well: the pid may have been handed to another
+                // process while the menu stood open.
+                self.error = match self.target {
+                    None => Some(fl!("task-menu-stale")),
+                    Some(target)
+                        if self.probe.get(target.pid).map(|p| p.starttime)
+                            != Some(target.starttime) =>
+                    {
+                        Some(fl!("task-gone"))
+                    }
+                    Some(target) => crate::processes::end(&[target.pid], force).err(),
+                };
             }
             Message::DismissError => self.error = None,
             Message::Performance(message) => {
@@ -644,9 +675,9 @@ fn valid(scope: Scope, logins: &[(String, Scope)]) -> Scope {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Action {
     /// `SIGTERM`: the application gets to close its windows and save.
-    EndTask(u32),
+    EndTask,
     /// `SIGKILL`: it does not.
-    KillTask(u32),
+    KillTask,
     /// Go to the process list, filtered to one row of the users page.
     Show(Whose),
 }
@@ -656,8 +687,8 @@ impl widget::menu::Action for Action {
 
     fn message(&self) -> Self::Message {
         match *self {
-            Self::EndTask(pid) => Message::EndTask { pid, force: false },
-            Self::KillTask(pid) => Message::EndTask { pid, force: true },
+            Self::EndTask => Message::EndTask { force: false },
+            Self::KillTask => Message::EndTask { force: true },
             Self::Show(whose) => Message::Show(whose),
         }
     }

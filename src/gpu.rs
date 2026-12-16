@@ -150,8 +150,9 @@ pub struct Gpus {
     buf: Vec<u8>,
     /// Where the DRM clients' `fdinfo` is read from: `/proc`, or a test's stand-in for it.
     proc: PathBuf,
-    /// Each client's engine counters at the last walk, by card, client and engine class.
-    engine_prev: HashMap<(String, u64, String), u64>,
+    /// Each client's engine counters at the last walk, by card, client and engine class: busy
+    /// nanoseconds and a zero, or busy cycles and total cycles where the driver counts so.
+    engine_prev: HashMap<(String, u64, String), (u64, u64)>,
     /// When the last walk was.
     walked_at: Option<Instant>,
     /// Each process's use of the cards, by pid.
@@ -380,7 +381,7 @@ impl Gpus {
             .map(|at| now.saturating_duration_since(at).as_nanos() as f64)
             .filter(|ns| *ns > 0.0);
         *walked_at = Some(now);
-        let usage = account(&clients, engine_prev);
+        let usage = account(&clients, engine_prev, elapsed);
 
         for card in cards.iter_mut().filter(|card| walks(card)) {
             if is_intel(card) {
@@ -454,9 +455,13 @@ impl Usage<'_> {
 /// A client seen for the first time counts as idle - there is nothing to take its counters
 /// against - and a client gone since the last walk simply drops out: neither can make a
 /// share go below nothing.
+///
+/// A counter in cycles is turned into nanoseconds of the `elapsed_ns` interval - its share
+/// of the total cycles, times the interval - so that both kinds add up the same way.
 fn account<'a>(
     clients: &'a [(u32, Client)],
-    prev: &mut HashMap<(String, u64, String), u64>,
+    prev: &mut HashMap<(String, u64, String), (u64, u64)>,
+    elapsed_ns: Option<f64>,
 ) -> Usage<'a> {
     let mut usage = Usage {
         shared: HashMap::new(),
@@ -479,17 +484,36 @@ fn account<'a>(
         }
         for (class, ns) in &client.engines {
             let key = (client.pdev.clone(), client.id, class.clone());
-            let delta = prev.get(&key).map_or(0, |seen| ns.saturating_sub(*seen));
-            *usage.card_busy.entry((pdev, class.as_str())).or_default() += delta;
-            *usage
-                .pid_busy
-                .entry((*pid, pdev, class.as_str()))
-                .or_default() += delta;
-            next.insert(key, *ns);
+            let delta = prev.get(&key).map_or(0, |seen| ns.saturating_sub(seen.0));
+            usage.add_busy(*pid, pdev, class, delta);
+            next.insert(key, (*ns, 0));
+        }
+        for (class, busy, total) in &client.cycles {
+            let key = (client.pdev.clone(), client.id, class.clone());
+            let delta = match (prev.get(&key), elapsed_ns) {
+                (Some(seen), Some(ns)) => {
+                    let span = total.saturating_sub(seen.1);
+                    if span > 0 {
+                        (busy.saturating_sub(seen.0) as f64 / span as f64 * ns) as u64
+                    } else {
+                        0
+                    }
+                }
+                _ => 0,
+            };
+            usage.add_busy(*pid, pdev, class, delta);
+            next.insert(key, (*busy, *total));
         }
     }
     *prev = next;
     usage
+}
+
+impl<'a> Usage<'a> {
+    fn add_busy(&mut self, pid: u32, pdev: &'a str, class: &'a str, ns: u64) {
+        *self.card_busy.entry((pdev, class)).or_default() += ns;
+        *self.pid_busy.entry((pid, pdev, class)).or_default() += ns;
+    }
 }
 
 #[cfg(test)]
@@ -679,6 +703,9 @@ struct Client {
     held: Option<u64>,
     /// Nanoseconds each engine class has been busy for this client since it opened the card.
     engines: Vec<(String, u64)>,
+    /// The same in GPU cycles, with the total cycles of the class beside them: `xe` counts
+    /// so (`drm-cycles-*`, `drm-total-cycles-*`), and publishes no `drm-engine-*` times.
+    cycles: Vec<(String, u64, u64)>,
     /// Engines of a class, where the driver has more than one: `drm-engine-capacity-*`.
     capacity: Vec<(String, u32)>,
 }
@@ -696,6 +723,7 @@ fn parse_fdinfo(text: &str) -> Option<Client> {
     let mut held = None;
     let mut engines = Vec::new();
     let mut capacity = Vec::new();
+    let (mut busy_cycles, mut total_cycles) = (Vec::new(), Vec::new());
     for line in text.lines() {
         let Some((key, value)) = line.split_once(':') else {
             continue;
@@ -716,6 +744,18 @@ fn parse_fdinfo(text: &str) -> Option<Client> {
                     let ns = value.strip_suffix("ns").unwrap_or(value).trim();
                     if let Ok(ns) = ns.parse() {
                         engines.push((class.to_owned(), ns));
+                    }
+                    continue;
+                }
+                if let Some(class) = key.strip_prefix("drm-cycles-") {
+                    if let Ok(cycles) = value.parse::<u64>() {
+                        busy_cycles.push((class, cycles));
+                    }
+                    continue;
+                }
+                if let Some(class) = key.strip_prefix("drm-total-cycles-") {
+                    if let Ok(cycles) = value.parse::<u64>() {
+                        total_cycles.push((class, cycles));
                     }
                     continue;
                 }
@@ -747,6 +787,15 @@ fn parse_fdinfo(text: &str) -> Option<Client> {
         memory: reported.then(|| resident.saturating_sub(shared / 2)),
         held,
         engines,
+        // A class counts only with both of its numbers: busy cycles alone have nothing to
+        // be a share of.
+        cycles: busy_cycles
+            .into_iter()
+            .filter_map(|(class, busy)| {
+                let (_, total) = total_cycles.iter().find(|(name, _)| *name == class)?;
+                Some((class.to_owned(), busy, *total))
+            })
+            .collect(),
         capacity,
     })
 }
@@ -1707,6 +1756,61 @@ mod tests {
         fs::write(sys.proc().join("500/fdinfo/3"), info(8, 100_000_000)).unwrap();
         gpus.sample(start + Duration::from_secs(1));
         assert_eq!(gpus.cards()[0].engines[0].busy, 0.0);
+    }
+
+    /// `xe` counts in cycles against total cycles, and prints no `drm-engine-*` times.
+    #[test]
+    fn an_xe_client_reports_its_engines_in_cycles() {
+        let client = parse_fdinfo(
+            "drm-client-id:\t7\ndrm-pdev:\t0000:00:02.0\n\
+             drm-cycles-rcs:\t1500\ndrm-total-cycles-rcs:\t90000\n\
+             drm-cycles-bcs:\t0\ndrm-total-cycles-bcs:\t90000\n\
+             drm-cycles-vcs:\t20\n\
+             drm-engine-capacity-vcs:\t2\ndrm-resident-gtt:\t4 MiB\n",
+        )
+        .unwrap();
+        assert!(client.engines.is_empty());
+        // vcs has no total and is no share of anything.
+        assert_eq!(
+            client.cycles,
+            [
+                ("rcs".to_owned(), 1500, 90_000),
+                ("bcs".to_owned(), 0, 90_000)
+            ]
+        );
+        assert_eq!(client.capacity, [("vcs".to_owned(), 2)]);
+        assert_eq!(client.memory, Some(4 << 20));
+    }
+
+    /// Two walks a second apart on an `xe` card: a quarter of the render cycles, and the
+    /// process takes the same quarter.
+    #[test]
+    fn xe_cycles_are_shares_of_the_interval() {
+        let sys = Sysfs::new("engines-xe");
+        sys.card("card0", "0000:00:02.0", "0x030000", "xe");
+        let info = |busy: u64, total: u64| {
+            format!(
+                "drm-client-id:\t7\ndrm-pdev:\t0000:00:02.0\n\
+                 drm-cycles-rcs:\t{busy}\ndrm-total-cycles-rcs:\t{total}\n"
+            )
+        };
+        sys.descriptor(500, 3, "/dev/dri/renderD128", &info(1000, 10_000));
+        let mut gpus = Gpus::scan(&sys.drm(), || None);
+        gpus.proc = sys.proc();
+        let start = Instant::now();
+        gpus.sample(start);
+        assert!(gpus.cards()[0].engines.is_empty());
+
+        fs::write(sys.proc().join("500/fdinfo/3"), info(3500, 20_000)).unwrap();
+        gpus.sample(start + Duration::from_secs(1));
+        assert_eq!(
+            gpus.cards()[0].engines,
+            [Engine {
+                class: "rcs".into(),
+                busy: 0.25
+            }]
+        );
+        assert_eq!(gpus.processes()[&500].busy, Some(0.25));
     }
 
     /// The per-process structs NVML fills, with C's padding.

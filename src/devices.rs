@@ -67,12 +67,14 @@ pub struct Interface {
     pub speed_mbps: Option<u32>,
 }
 
-/// Everything read about the devices seen so far, keyed by the kernel's name for them.
+/// Everything read about the devices on the probe's lists, keyed by the kernel's name for
+/// them.
 ///
 /// A drive plugged in later is read then and not before: [`Catalog::refresh`] is handed the
-/// names the probe found this tick and reads only what it has never seen. The entries of
-/// devices that went away are kept - they cost a string each, and a stick pulled out and put
-/// back is the common case.
+/// names the probe found this tick and reads only what it has not seen. A device gone from
+/// the lists is forgotten: the kernel hands its name to whatever comes next - the next stick
+/// is `sdb` too - and a card whose link went down may come back at another speed. Reading it
+/// again costs four small files for a disk and one walk of `pci.ids` for a card.
 #[derive(Debug, Default)]
 pub struct Catalog {
     disks: HashMap<Box<str>, Disk>,
@@ -80,21 +82,23 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    /// Reads whatever in these two lists is new. Called every tick; costs nothing on the
-    /// ticks where nothing was plugged in or out.
-    pub fn refresh<'a>(
-        &mut self,
-        disks: impl Iterator<Item = &'a str>,
-        nets: impl Iterator<Item = &'a str>,
-    ) {
+    /// Reads whatever in these two lists is new, and forgets what is no longer in them.
+    /// Called every tick; costs nothing on the ticks where nothing was plugged in or out.
+    pub fn refresh(&mut self, disks: &[&str], nets: &[&str]) {
+        self.disks.retain(|name, _| disks.contains(&&**name));
+        self.nets.retain(|name, _| nets.contains(&&**name));
         for name in disks {
-            if !self.disks.contains_key(name) {
-                self.disks.insert(Box::from(name), read_disk(name));
+            if !self.disks.contains_key(*name) {
+                self.disks.insert(Box::from(*name), read_disk(name));
             }
         }
         // The card names are collected first: naming them means walking a megabyte and a
         // half of pci.ids, and one walk answers for all of them.
-        let unknown: Vec<&str> = nets.filter(|name| !self.nets.contains_key(*name)).collect();
+        let unknown: Vec<&str> = nets
+            .iter()
+            .copied()
+            .filter(|name| !self.nets.contains_key(*name))
+            .collect();
         if unknown.is_empty() {
             return;
         }
@@ -118,11 +122,16 @@ impl Catalog {
 
 fn read_disk(name: &str) -> Disk {
     let path = Path::new(BLOCK_DIR).join(name);
+    let mmc_type = name
+        .starts_with("mmcblk")
+        .then(|| read_trimmed(&path.join("device/type")))
+        .flatten();
     Disk {
         kind: disk_kind(
             name,
             read_bool(&path.join("removable")),
             read_bool(&path.join("queue/rotational")),
+            mmc_type.as_deref(),
         ),
         // The model is right-padded with spaces to a fixed width by both the NVMe and the
         // SCSI drivers, so the trim is required and not cosmetic.
@@ -134,9 +143,25 @@ fn read_disk(name: &str) -> Disk {
 /// An NVMe namespace reports `rotational` as 0 like any SSD, and would otherwise be flattened
 /// into one. Removable is asked before the platter question because a stick answers it with
 /// whatever its bridge chip felt like.
-fn disk_kind(name: &str, removable: Option<bool>, rotational: Option<bool>) -> DiskKind {
+///
+/// An MMC device answers neither question: it reports neither removable nor spinning,
+/// whether it is an SD card in a built-in reader or eMMC soldered to the board. Its card
+/// type, `mmc_type`, tells the two apart; a card is removable, and eMMC goes unnamed rather
+/// than be called an SSD it is not.
+fn disk_kind(
+    name: &str,
+    removable: Option<bool>,
+    rotational: Option<bool>,
+    mmc_type: Option<&str>,
+) -> DiskKind {
     if name.starts_with("nvme") {
         DiskKind::Nvme
+    } else if name.starts_with("mmcblk") {
+        if mmc_type == Some("SD") {
+            DiskKind::Removable
+        } else {
+            DiskKind::Unknown
+        }
     } else if removable == Some(true) {
         DiskKind::Removable
     } else {
@@ -170,10 +195,11 @@ fn read_interface(name: &str, pci: Option<(String, String)>) -> Interface {
         model,
         short,
         // `speed` answers with an error while the link is down and with -1 where the number
-        // would be meaningless; both come back as no speed at all.
+        // would be meaningless, and some drivers say 0; all come back as no speed at all.
         speed_mbps: read_trimmed(&path.join("speed"))
             .and_then(|text| text.parse::<i64>().ok())
-            .and_then(|mbps| u32::try_from(mbps).ok()),
+            .and_then(|mbps| u32::try_from(mbps).ok())
+            .filter(|mbps| *mbps > 0),
     }
 }
 
@@ -411,22 +437,32 @@ mod tests {
     #[test]
     fn a_drive_is_named_by_what_it_is() {
         assert_eq!(
-            disk_kind("nvme0n1", Some(false), Some(false)),
+            disk_kind("nvme0n1", Some(false), Some(false), None),
             DiskKind::Nvme
         );
         // A namespace that says it spins is still NVMe: the flag is not the question.
         assert_eq!(
-            disk_kind("nvme0n1", Some(false), Some(true)),
+            disk_kind("nvme0n1", Some(false), Some(true), None),
             DiskKind::Nvme
         );
-        assert_eq!(disk_kind("sda", Some(false), Some(true)), DiskKind::Hdd);
-        assert_eq!(disk_kind("sda", Some(false), Some(false)), DiskKind::Ssd);
+        assert_eq!(disk_kind("sda", Some(false), Some(true), None), DiskKind::Hdd);
+        assert_eq!(disk_kind("sda", Some(false), Some(false), None), DiskKind::Ssd);
         // A stick is removable first and whatever its bridge chip claims second.
         assert_eq!(
-            disk_kind("sdb", Some(true), Some(true)),
+            disk_kind("sdb", Some(true), Some(true), None),
             DiskKind::Removable
         );
-        assert_eq!(disk_kind("sdc", None, None), DiskKind::Unknown);
+        assert_eq!(disk_kind("sdc", None, None, None), DiskKind::Unknown);
+        // An SD card and eMMC both say neither removable nor spinning; the card type tells
+        // them apart, and eMMC is not called an SSD.
+        assert_eq!(
+            disk_kind("mmcblk0", Some(false), Some(false), Some("SD")),
+            DiskKind::Removable
+        );
+        assert_eq!(
+            disk_kind("mmcblk0", Some(false), Some(false), Some("MMC")),
+            DiskKind::Unknown
+        );
     }
 
     /// The four names the two real machines actually produce, and the one that shortens to

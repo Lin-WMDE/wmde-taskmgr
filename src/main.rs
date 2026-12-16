@@ -20,8 +20,15 @@ mod wifi;
 mod windows;
 
 fn main() -> cosmic::iced::Result {
+    // Warnings by default: what the crate has to say about a source it could not read - logind,
+    // the compositor, NVML, /proc - is a warning, and without `RUST_LOG` the filter would
+    // otherwise pass errors alone.
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::builder()
+                .with_default_directive(tracing_subscriber::filter::LevelFilter::WARN.into())
+                .from_env_lossy(),
+        )
         .init();
     localize::localize();
     // A second press of the shortcut brings the running copy forward instead of opening a

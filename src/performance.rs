@@ -98,10 +98,10 @@ fn tile_columns(n: usize) -> usize {
 /// One row of the rail, in the reference's order.
 ///
 /// The processor and the memory are the machine; a disk and a card are one of however many
-/// the machine has, and carry their place in the probe's list. That list is sorted by name
-/// and only changes when hardware does, so the number is stable between rescans - and
-/// [`valid`] catches the rescan where it is not. A graphics card carries its place in
-/// [`Gpus`], which is read once and never changes.
+/// the machine has, and carry their place in the probe's list. That list is sorted by name,
+/// so a device plugged in or pulled out moves everything after it: [`follow_device`] moves
+/// the selection with its device, by name, on the tick the list changes. A graphics card
+/// carries its place in [`Gpus`], which is read once and never changes.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Device {
     #[default]
@@ -159,11 +159,9 @@ fn elide(text: &str, chars: usize) -> String {
     format!("{}…", head.trim_end())
 }
 
-/// Keeps a selection pointing at something that still exists.
-///
-/// A stick pulled out or a cable unplugged shortens the list under the selection, and the
-/// numbers of everything after it shift by one. Rather than follow a device that may not be
-/// back, the page falls to the processor - the one row that is always there.
+/// Keeps a selection pointing at something that still exists: a number past the end of its
+/// list falls to the processor, the one row that is always there. Disks and network cards
+/// have been moved to their new places by [`follow_device`] before this runs.
 const fn valid(device: Device, disks: usize, nets: usize, gpus: usize) -> Device {
     match device {
         Device::Disk(i) if i >= disks => Device::Cpu,
@@ -274,18 +272,51 @@ fn share(used: u64, total: u64) -> f32 {
     (used as f64 / total.max(1) as f64).clamp(0.0, 1.0) as f32
 }
 
-/// Pushes this tick onto one history per device, growing the set to match the probe.
-///
-/// A change of length clears them all: a device is addressed by its place in the list, and a
-/// list that gained or lost one has moved everything after it. Hardware appearing is rare
-/// enough that a minute of history is the right thing to spend on getting it right.
-fn push_devices(sets: &mut Vec<Rings>, kind: Kind, meters: &[DeviceRate]) {
-    if sets.len() != meters.len() {
-        *sets = (0..meters.len()).map(|_| rings()).collect();
-    }
+/// Pushes this tick onto one history per device. The sets stand in the probe's order already:
+/// [`follow`] has moved them on the tick the list changed.
+fn push_devices(sets: &mut [Rings], kind: Kind, meters: &[DeviceRate]) {
     for (set, meter) in sets.iter_mut().zip(meters) {
         set[kind.index()].push(&[meter.rate[0] as f32, meter.rate[1] as f32]);
     }
+}
+
+/// Moves each device's set to the place the device has in `new`, matched by name. A device
+/// new to the list starts empty, and one gone from it takes its history away: a stick pulled
+/// out and another put in under the same length of list never share a graph.
+fn follow<T>(sets: Vec<T>, old: &[Box<str>], new: &[&str], fresh: impl Fn() -> T) -> Vec<T> {
+    let mut sets: Vec<Option<T>> = sets.into_iter().map(Some).collect();
+    new.iter()
+        .map(|name| {
+            old.iter()
+                .position(|seen| **seen == **name)
+                .and_then(|i| sets.get_mut(i))
+                .and_then(Option::take)
+                .unwrap_or_else(&fresh)
+        })
+        .collect()
+}
+
+/// The selection after the disk and network lists changed under it: the same device at its
+/// new place, or the processor when the device is gone.
+fn follow_device(
+    device: Device,
+    disks: (&[Box<str>], &[&str]),
+    nets: (&[Box<str>], &[&str]),
+) -> Device {
+    let find = |(old, new): (&[Box<str>], &[&str]), i: usize| {
+        let name = old.get(i)?;
+        new.iter().position(|now| **now == **name)
+    };
+    match device {
+        Device::Disk(i) => find(disks, i).map_or(Device::Cpu, Device::Disk),
+        Device::Network(i) => find(nets, i).map_or(Device::Cpu, Device::Network),
+        other => other,
+    }
+}
+
+/// Whether a list of names is still the one the histories were matched to.
+fn same_names(seen: &[Box<str>], now: &[&str]) -> bool {
+    seen.len() == now.len() && seen.iter().zip(now).all(|(a, b)| **a == **b)
 }
 
 /// One colour per device, taken from the theme's roles.
@@ -330,6 +361,9 @@ pub struct Performance {
     /// One set per disk and one per network card, in the probe's order.
     disks: Vec<Rings>,
     nets: Vec<Rings>,
+    /// The names those sets, `disk_active` and the selection were last matched to.
+    disk_names: Vec<Box<str>>,
+    net_names: Vec<Box<str>>,
     /// Each disk's active time, as a share in its first band, beside `disks`.
     disk_active: Vec<Rings>,
     disk_stats: DiskStats,
@@ -390,6 +424,8 @@ impl Performance {
             cores: Vec::new(),
             disks: Vec::new(),
             nets: Vec::new(),
+            disk_names: Vec::new(),
+            net_names: Vec::new(),
             disk_active: Vec::new(),
             disk_stats: DiskStats::default(),
             disk_activity: Vec::new(),
@@ -451,23 +487,48 @@ impl Performance {
         // The machine-wide disk and network rings are left alone: the rail draws one row per
         // device, and nothing is left to draw their sum. The panel applet still does, out of
         // its own probe.
-        self.catalog.refresh(
-            self.probe.disks().iter().map(|meter| &*meter.name),
-            self.probe.nets().iter().map(|meter| &*meter.name),
-        );
-        push_devices(&mut self.disks, Kind::Disk, self.probe.disks());
-        push_devices(&mut self.nets, Kind::Network, self.probe.nets());
-
-        let names: Vec<&str> = self
+        let disk_names: Vec<&str> = self
             .probe
             .disks()
             .iter()
             .map(|meter| &*meter.name)
             .collect();
-        self.disk_activity = self.disk_stats.sample(&names, Instant::now());
-        if self.disk_active.len() != names.len() {
-            self.disk_active = (0..names.len()).map(|_| rings()).collect();
+        let net_names: Vec<&str> = self.probe.nets().iter().map(|meter| &*meter.name).collect();
+        // The lists are sorted by name, so hardware coming or going moves the devices after
+        // it: the histories and the selection follow their device by name.
+        if !same_names(&self.disk_names, &disk_names) || !same_names(&self.net_names, &net_names)
+        {
+            self.device = follow_device(
+                self.device,
+                (&self.disk_names, &disk_names),
+                (&self.net_names, &net_names),
+            );
+            self.disks = follow(
+                std::mem::take(&mut self.disks),
+                &self.disk_names,
+                &disk_names,
+                rings,
+            );
+            self.disk_active = follow(
+                std::mem::take(&mut self.disk_active),
+                &self.disk_names,
+                &disk_names,
+                rings,
+            );
+            self.nets = follow(
+                std::mem::take(&mut self.nets),
+                &self.net_names,
+                &net_names,
+                rings,
+            );
+            self.disk_names = disk_names.iter().map(|name| Box::from(*name)).collect();
+            self.net_names = net_names.iter().map(|name| Box::from(*name)).collect();
         }
+        self.catalog.refresh(&disk_names, &net_names);
+        push_devices(&mut self.disks, Kind::Disk, self.probe.disks());
+        push_devices(&mut self.nets, Kind::Network, self.probe.nets());
+
+        self.disk_activity = self.disk_stats.sample(&disk_names, Instant::now());
         for (set, activity) in self.disk_active.iter_mut().zip(&self.disk_activity) {
             if let Some(activity) = activity {
                 set[Kind::Disk.index()].push(&[activity.active, 0.0]);
@@ -1834,13 +1895,16 @@ impl Performance {
 }
 
 /// Where an engine class goes among a card's engines: the reference's order, 3D first.
+///
+/// `xe` names its classes after the hardware - `rcs`, `ccs`, `bcs`, `vcs`, `vecs` - and they
+/// are the render, compute, copy, video and video-enhance engines `i915` names in words.
 fn engine_rank(class: &str) -> (u8, &str) {
     let rank = match class {
-        "render" | "gfx" => 0,
-        "compute" => 1,
-        "copy" | "dma" => 2,
-        "video" => 3,
-        "video-enhance" | "vpe" => 4,
+        "render" | "gfx" | "rcs" => 0,
+        "compute" | "ccs" => 1,
+        "copy" | "dma" | "bcs" => 2,
+        "video" | "vcs" => 3,
+        "video-enhance" | "vpe" | "vecs" => 4,
         "dec" => 5,
         "enc" => 6,
         "enc_1" => 7,
@@ -1853,11 +1917,11 @@ fn engine_rank(class: &str) -> (u8, &str) {
 /// What to call an engine class. A class this does not know goes by the driver's name.
 fn engine_label(class: &str) -> String {
     match class {
-        "render" | "gfx" => fl!("engine-3d"),
-        "compute" => fl!("engine-compute"),
-        "copy" | "dma" => fl!("engine-copy"),
-        "video" => fl!("engine-video"),
-        "video-enhance" | "vpe" => fl!("engine-video-enhance"),
+        "render" | "gfx" | "rcs" => fl!("engine-3d"),
+        "compute" | "ccs" => fl!("engine-compute"),
+        "copy" | "dma" | "bcs" => fl!("engine-copy"),
+        "video" | "vcs" => fl!("engine-video"),
+        "video-enhance" | "vpe" | "vecs" => fl!("engine-video-enhance"),
         "dec" => fl!("engine-decode"),
         "enc" => fl!("engine-encode"),
         "enc_1" => fl!("engine-encode-2"),
@@ -2307,6 +2371,66 @@ mod tests {
         assert_eq!(valid(Device::Gpu(1), 0, 0, 1), Device::Cpu);
         // The two that are always there are never touched, whatever is plugged in.
         assert_eq!(valid(Device::Memory, 0, 0, 0), Device::Memory);
+    }
+
+    fn names(list: &[&str]) -> Vec<Box<str>> {
+        list.iter().map(|name| Box::from(*name)).collect()
+    }
+
+    /// A device plugged in or pulled out moves the ones after it; the selection goes with
+    /// its device, and falls to the processor only when its own device is the one gone.
+    #[test]
+    fn a_selection_follows_its_device_by_name() {
+        let disks = names(&["nvme0n1", "sda", "sdb"]);
+        let nets = names(&["wlan0"]);
+        let none: (&[Box<str>], &[&str]) = (&[], &[]);
+        // sda pulled out: sdb, selected, moves up one.
+        assert_eq!(
+            follow_device(Device::Disk(2), (&disks, &["nvme0n1", "sdb"]), none),
+            Device::Disk(1)
+        );
+        // sda pulled out while selected: it is not followed onto sdb.
+        assert_eq!(
+            follow_device(Device::Disk(1), (&disks, &["nvme0n1", "sdb"]), none),
+            Device::Cpu
+        );
+        // A cable plugged in sorts the wired card before the wireless one on screen.
+        assert_eq!(
+            follow_device(Device::Network(0), none, (&nets, &["enp4s0", "wlan0"])),
+            Device::Network(1)
+        );
+        // One card swapped for another in the same tick: same length, different card.
+        assert_eq!(
+            follow_device(Device::Network(0), none, (&nets, &["enp4s0"])),
+            Device::Cpu
+        );
+        assert_eq!(
+            follow_device(Device::Gpu(0), none, none),
+            Device::Gpu(0)
+        );
+    }
+
+    /// Each device keeps its own history across a change of the list, and a device new to
+    /// it starts empty - even when the list kept its length.
+    #[test]
+    fn a_history_stays_with_its_device() {
+        let old = names(&["nvme0n1", "sda", "sdb"]);
+        assert_eq!(
+            follow(vec![1, 2, 3], &old, &["nvme0n1", "sdb"], || 0),
+            [1, 3]
+        );
+        assert_eq!(
+            follow(vec![1, 2, 3], &old, &["nvme0n1", "sda", "sdb", "sdc"], || 0),
+            [1, 2, 3, 0]
+        );
+        assert_eq!(
+            follow(vec![5], &names(&["enp4s0"]), &["wlan0"], || 0),
+            [0]
+        );
+        // The first tick: nothing seen before, everything starts empty.
+        assert_eq!(follow(Vec::new(), &[], &["sda"], || 0), [0]);
+        assert!(same_names(&old, &["nvme0n1", "sda", "sdb"]));
+        assert!(!same_names(&old, &["nvme0n1", "sda", "sdc"]));
     }
 
     /// The facts column fills rows of two, in a fixed order, with only what the card reports.

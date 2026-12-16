@@ -34,8 +34,8 @@ const STAT_STARTTIME: usize = 19;
 
 /// One process, as the list shows it.
 ///
-/// The identity half - pid, start time, name, command line - is read once. The numbers are
-/// rewritten every tick.
+/// The identity half - pid, start time, name, command line - is read when the process is
+/// first seen and again when it calls `exec`. The numbers are rewritten every tick.
 #[derive(Clone, Debug)]
 pub struct Process {
     pub pid: u32,
@@ -51,7 +51,10 @@ pub struct Process {
     /// inherited by every child. `None` for what runs outside any login - kernel threads,
     /// system daemons, and the user manager with everything under it.
     ///
-    /// Read once, with the command line: a process keeps the session it was born into.
+    /// Read with the command line, and once more for a process that has none whenever the
+    /// logins change ([`Probe::refresh_sessions`]): `pam_loginuid` hands a session to a
+    /// process already running - `login`, the privileged `sshd-session` - and nothing else
+    /// would notice.
     pub session: Option<u32>,
     /// The account whose service manager runs this process as a desktop application: a unit
     /// `app-*.service` right under `user@UID.service/app.slice`, the way the panel's app list
@@ -81,6 +84,10 @@ pub struct Process {
     /// was refused - which is every process of another user.
     pub disk: Option<[f64; 2]>,
 
+    /// The kernel's own name out of `stat`, as bytes: at most fifteen of them, cut wherever
+    /// the cap fell, so not necessarily UTF-8. A different one under the same start time
+    /// means the process has called `exec`, and its identity is read again.
+    comm: Box<[u8]>,
     /// `utime + stime` at the previous tick.
     prev_cpu: u64,
     /// `read_bytes`, `write_bytes` at the previous tick.
@@ -116,6 +123,7 @@ impl Process {
             swap: 0,
             cpu: 0.0,
             disk: None,
+            comm: name.as_bytes()[..name.len().min(15)].into(),
             prev_cpu: 0,
             prev_io: None,
             seen: 0,
@@ -135,7 +143,7 @@ pub struct Probe {
     buf_io: Vec<u8>,
     buf_cmdline: Vec<u8>,
     path: String,
-    /// Sum of every field of the aggregate `cpu` line, previous tick.
+    /// [`total_cpu`] at the previous tick.
     prev_total_cpu: u64,
     last: Option<Instant>,
     tick: u64,
@@ -218,6 +226,21 @@ impl Probe {
         self.procs.get(&pid)
     }
 
+    /// Reads the session again for every process that has none. Called when logind reports
+    /// a change in logins, which is when `pam_loginuid` may have given one to a process
+    /// already in the list; kernel threads never get one and are skipped.
+    pub fn refresh_sessions(&mut self) {
+        for p in self
+            .procs
+            .values_mut()
+            .filter(|p| p.session.is_none() && !p.is_kernel_thread())
+        {
+            if read_into(&mut self.path, &mut self.buf_session, p.pid, "sessionid") {
+                p.session = parse_session(&self.buf_session);
+            }
+        }
+    }
+
     fn update(&mut self, pid: u32, dt: f64, cpu_delta: u64) {
         if !read_into(&mut self.path, &mut self.buf_stat, pid, "stat") {
             return;
@@ -228,52 +251,51 @@ impl Probe {
 
         // A pid can be handed to a new process between two walks. The start time is what
         // tells the two apart, and the cached name and command line must not survive that.
-        let fresh = match self.procs.get(&pid) {
-            Some(p) => p.starttime != stat.starttime,
-            None => true,
-        };
-        if fresh {
-            let has_cmdline = read_into(&mut self.path, &mut self.buf_cmdline, pid, "cmdline");
-            let name = has_cmdline
-                .then(|| full_name(stat.comm, &self.buf_cmdline))
-                .flatten()
-                .map_or_else(
-                    || stat.comm.to_owned().into_boxed_str(),
-                    |name| name.into_boxed_str(),
-                );
-            let cmdline = if has_cmdline {
-                parse_cmdline(&self.buf_cmdline)
-            } else {
-                Box::default()
-            };
-            let session = read_into(&mut self.path, &mut self.buf_session, pid, "sessionid")
-                .then(|| parse_session(&self.buf_session))
-                .flatten();
-            let app_of = read_into(&mut self.path, &mut self.buf_cgroup, pid, "cgroup")
-                .then(|| parse_app_unit(&self.buf_cgroup))
-                .flatten();
-            self.procs.insert(
+        // `exec` keeps the pid and the start time both and gives itself away by the name: the
+        // identity is read again, and the counters carry on.
+        let known = self
+            .procs
+            .get(&pid)
+            .filter(|p| p.starttime == stat.starttime)
+            .map(|p| *p.comm == *stat.comm);
+        if known != Some(true) {
+            let identity = Identity::read(
+                &mut self.path,
+                [
+                    &mut self.buf_cmdline,
+                    &mut self.buf_session,
+                    &mut self.buf_cgroup,
+                ],
                 pid,
-                Process {
-                    pid,
-                    ppid: stat.ppid,
-                    uid: 0,
-                    starttime: stat.starttime,
-                    name,
-                    cmdline,
-                    session,
-                    app_of,
-                    threads: 0,
-                    rss: 0,
-                    data: 0,
-                    swap: 0,
-                    cpu: 0.0,
-                    disk: None,
-                    prev_cpu: stat.cpu_ticks,
-                    prev_io: None,
-                    seen: 0,
-                },
+                stat.comm,
             );
+            match self.procs.get_mut(&pid).filter(|_| known.is_some()) {
+                Some(p) => identity.apply(p),
+                None => {
+                    let mut p = Process {
+                        pid,
+                        ppid: stat.ppid,
+                        uid: 0,
+                        starttime: stat.starttime,
+                        name: Box::default(),
+                        cmdline: Box::default(),
+                        session: None,
+                        app_of: None,
+                        threads: 0,
+                        rss: 0,
+                        data: 0,
+                        swap: 0,
+                        cpu: 0.0,
+                        disk: None,
+                        comm: Box::default(),
+                        prev_cpu: stat.cpu_ticks,
+                        prev_io: None,
+                        seen: 0,
+                    };
+                    identity.apply(&mut p);
+                    self.procs.insert(pid, p);
+                }
+            }
         }
 
         let status = read_into(&mut self.path, &mut self.buf_status, pid, "status")
@@ -327,7 +349,7 @@ impl Probe {
         };
     }
 
-    /// Sum of every field of the aggregate `cpu` line: the machine's whole capacity per tick.
+    /// The machine's whole capacity per tick, out of the aggregate `cpu` line.
     ///
     /// Read 256 bytes deep on purpose. The aggregate line fits, and the kernel does not
     /// format the per-core lines that follow it unless they are asked for.
@@ -340,14 +362,21 @@ impl Probe {
         let Ok(n) = f.read(&mut head) else {
             return 0;
         };
-        let Some(line) = head[..n].split(|b| *b == b'\n').next() else {
-            return 0;
-        };
-        let Some(rest) = line.strip_prefix(b"cpu ") else {
-            return 0;
-        };
-        fields(rest).map(atou64).sum()
+        total_cpu(&head[..n])
     }
+}
+
+/// The first eight fields of the aggregate `cpu` line, `user` to `steal`. `guest` and
+/// `guest_nice` come after them and are already counted inside `user` and `nice`: summing
+/// them too would count a running virtual machine twice and shrink every process's share.
+fn total_cpu(head: &[u8]) -> u64 {
+    let Some(line) = head.split(|b| *b == b'\n').next() else {
+        return 0;
+    };
+    let Some(rest) = line.strip_prefix(b"cpu ") else {
+        return 0;
+    };
+    fields(rest).take(8).map(atou64).sum()
 }
 
 /// Read one `/proc/<pid>/<file>` into `buf`, replacing what was there.
@@ -367,8 +396,56 @@ fn read_into(path: &mut String, buf: &mut Vec<u8>, pid: u32, file: &str) -> bool
     f.read_to_end(buf).is_ok()
 }
 
+/// What a process is, as opposed to what it is doing: read when it first appears and again
+/// after an `exec`, never on an ordinary tick.
+struct Identity {
+    comm: Box<[u8]>,
+    name: Box<str>,
+    cmdline: Box<str>,
+    session: Option<u32>,
+    app_of: Option<u32>,
+}
+
+impl Identity {
+    /// The buffers are the command line's, the session's and the cgroup's, in that order.
+    fn read(path: &mut String, bufs: [&mut Vec<u8>; 3], pid: u32, comm: &[u8]) -> Self {
+        let [cmdline_buf, session_buf, cgroup_buf] = bufs;
+        let has_cmdline = read_into(path, cmdline_buf, pid, "cmdline");
+        let name = has_cmdline
+            .then(|| full_name(comm, cmdline_buf))
+            .flatten()
+            .unwrap_or_else(|| String::from_utf8_lossy(comm).into_owned());
+        Self {
+            comm: comm.into(),
+            name: name.into_boxed_str(),
+            cmdline: if has_cmdline {
+                parse_cmdline(cmdline_buf)
+            } else {
+                Box::default()
+            },
+            session: read_into(path, session_buf, pid, "sessionid")
+                .then(|| parse_session(session_buf))
+                .flatten(),
+            app_of: read_into(path, cgroup_buf, pid, "cgroup")
+                .then(|| parse_app_unit(cgroup_buf))
+                .flatten(),
+        }
+    }
+
+    fn apply(self, p: &mut Process) {
+        p.comm = self.comm;
+        p.name = self.name;
+        p.cmdline = self.cmdline;
+        p.session = self.session;
+        p.app_of = self.app_of;
+    }
+}
+
 struct Stat<'a> {
-    comm: &'a str,
+    /// Bytes, not text: the kernel cuts the name at fifteen bytes wherever they fall, which
+    /// is inside a character for any long enough non-ASCII name, and a process may set any
+    /// bytes at all. Neither may cost the process its place in the list.
+    comm: &'a [u8],
     ppid: u32,
     threads: u32,
     starttime: u64,
@@ -425,7 +502,7 @@ fn parse_stat(raw: &[u8]) -> Option<Stat<'_>> {
     if close <= open {
         return None;
     }
-    let comm = std::str::from_utf8(&raw[open + 1..close]).ok()?;
+    let comm = &raw[open + 1..close];
     let rest = raw.get(close + 2..)?;
     // Walked forward with `nth` rather than collected: the indices only ever increase, and a
     // Vec here would be one allocation per process per tick.
@@ -518,12 +595,15 @@ fn parse_io(raw: &[u8]) -> [u64; 2] {
 /// It restores what the cap took and touches nothing else: a process that renamed itself
 /// through `prctl` has an `argv[0]` that no longer agrees, and a login shell writes `-bash`
 /// where `comm` says `bash`. Both keep `comm`, which is what they meant to be called.
-fn full_name(comm: &str, raw: &[u8]) -> Option<String> {
+///
+/// The comparison is on bytes: a cut that fell inside a character leaves `comm` with half of
+/// it, which is no text at all but still a prefix of the whole name.
+fn full_name(comm: &[u8], raw: &[u8]) -> Option<String> {
     let argv0 = raw.split(|b| *b == 0).next()?;
-    let argv0 = std::str::from_utf8(argv0).ok()?;
     // `argv[0]` is a path as often as it is a name, and the name is what a list shows.
-    let name = argv0.rsplit('/').next()?;
-    (name.len() > comm.len() && name.starts_with(comm)).then(|| name.to_owned())
+    let name = argv0.rsplit(|b| *b == b'/').next()?;
+    (name.len() > comm.len() && name.starts_with(comm))
+        .then(|| String::from_utf8_lossy(name).into_owned())
 }
 
 fn parse_cmdline(raw: &[u8]) -> Box<str> {
@@ -571,12 +651,12 @@ mod tests {
     fn the_name_the_kernel_cut_is_put_back() {
         // Fifteen characters is all `comm` holds, and every one of these arrived cut.
         assert_eq!(
-            full_name("wmde-applet-blu", b"wmde-applet-bluetooth\0").as_deref(),
+            full_name(b"wmde-applet-blu", b"wmde-applet-bluetooth\0").as_deref(),
             Some("wmde-applet-bluetooth")
         );
         assert_eq!(
             full_name(
-                "wmde-files-appl",
+                b"wmde-files-appl",
                 b"/usr/bin/wmde-files-applet\0--desktop\0"
             )
             .as_deref(),
@@ -589,14 +669,14 @@ mod tests {
     fn a_name_that_is_not_a_cut_one_is_left_alone() {
         // A login shell writes `-bash` where `comm` says `bash`: a different string, not a
         // longer one, and `comm` is what the shell meant to be called.
-        assert_eq!(full_name("bash", b"-bash\0"), None);
+        assert_eq!(full_name(b"bash", b"-bash\0"), None);
         // Renamed through prctl: `argv[0]` no longer describes it at all.
-        assert_eq!(full_name("gmain", b"/usr/bin/wmde-files\0"), None);
+        assert_eq!(full_name(b"gmain", b"/usr/bin/wmde-files\0"), None);
         // Nothing longer to offer.
-        assert_eq!(full_name("wmde-comp", b"wmde-comp\0"), None);
-        assert_eq!(full_name("wmde-comp", b"/usr/bin/comp\0"), None);
+        assert_eq!(full_name(b"wmde-comp", b"wmde-comp\0"), None);
+        assert_eq!(full_name(b"wmde-comp", b"/usr/bin/comp\0"), None);
         // A kernel thread has an empty command line.
-        assert_eq!(full_name("kworker/0:1", b""), None);
+        assert_eq!(full_name(b"kworker/0:1", b""), None);
     }
 
     #[test]
@@ -605,11 +685,55 @@ mod tests {
         // gets wrong.
         let raw = b"42 ((ugly) name)) S 7 42 42 0 -1 4194304 100 0 0 0 11 22 0 0 20 0 3 0 999 0";
         let stat = parse_stat(raw).expect("parses");
-        assert_eq!(stat.comm, "(ugly) name)");
+        assert_eq!(stat.comm, b"(ugly) name)");
         assert_eq!(stat.ppid, 7);
         assert_eq!(stat.threads, 3);
         assert_eq!(stat.starttime, 999);
         assert_eq!(stat.cpu_ticks, 33);
+    }
+
+    /// `stat` with this `comm` and the numbers of the test above.
+    fn stat_with(comm: &[u8]) -> Vec<u8> {
+        let mut raw = b"42 (".to_vec();
+        raw.extend_from_slice(comm);
+        raw.extend_from_slice(b") S 7 42 42 0 -1 4194304 100 0 0 0 11 22 0 0 20 0 3 0 999 0");
+        raw
+    }
+
+    #[test]
+    fn a_name_cut_inside_a_character_keeps_its_process_and_its_whole_name() {
+        // Eight Cyrillic letters are sixteen bytes; the kernel keeps fifteen and leaves half
+        // of the last letter behind.
+        let whole = "резервне-копіювання.sh";
+        let cut = &whole.as_bytes()[..15];
+        assert!(std::str::from_utf8(cut).is_err(), "the cut is inside a character");
+        let raw = stat_with(cut);
+        let stat = parse_stat(&raw).expect("parses");
+        assert_eq!(stat.comm, cut);
+        assert_eq!(stat.cpu_ticks, 33);
+        let argv = format!("/home/user/{whole}\0");
+        assert_eq!(
+            full_name(stat.comm, argv.as_bytes()).as_deref(),
+            Some(whole)
+        );
+    }
+
+    #[test]
+    fn a_name_that_is_not_text_keeps_its_process() {
+        let raw = stat_with(b"\xff\xfe");
+        let stat = parse_stat(&raw).expect("parses");
+        assert_eq!(stat.comm, b"\xff\xfe");
+        assert_eq!(stat.starttime, 999);
+        assert_eq!(full_name(stat.comm, b"\xff\xfe\0"), None);
+    }
+
+    #[test]
+    fn guest_time_is_not_counted_twice() {
+        // user nice system idle iowait irq softirq steal guest guest_nice: the last two are
+        // already inside user and nice.
+        let head = b"cpu  100 10 50 800 5 1 2 3 40 4\ncpu0 50 5 25 400 2 0 1 1 20 2\n";
+        assert_eq!(total_cpu(head), 100 + 10 + 50 + 800 + 5 + 1 + 2 + 3);
+        assert_eq!(total_cpu(b"intr 1 2 3\n"), 0);
     }
 
     #[test]

@@ -25,6 +25,9 @@ group-desktop-shell = Desktop shell
 
 end-task = End task
 kill-task = Force quit
+# The menu opened over a row this window no longer knows: the list refreshed right under the click.
+task-menu-stale = The list refreshed while the menu was opening. Open the menu again.
+task-gone = The process has already ended.
 
 # Which login this is. A row on the users page is one login, not one account.
 session-desktop = Desktop

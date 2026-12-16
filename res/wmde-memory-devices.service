@@ -33,7 +33,8 @@ PrivateDevices=yes
 ProtectKernelModules=yes
 ProtectKernelTunables=yes
 ProtectControlGroups=yes
-RestrictAddressFamilies=
+# "none", not an empty value: an empty assignment resets the list and restricts nothing.
+RestrictAddressFamilies=none
 RestrictNamespaces=yes
 RestrictRealtime=yes
 LockPersonality=yes
