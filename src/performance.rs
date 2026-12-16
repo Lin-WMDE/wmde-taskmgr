@@ -663,7 +663,8 @@ impl Performance {
                     gap: 0.0,
                 },
             )
-            .style(style);
+            .style(style)
+            .lines(graph_lines(kind));
             match ceiling {
                 Some(top) => strip.ceiling(top).into(),
                 None => strip.into(),
@@ -697,6 +698,7 @@ impl Performance {
         // No grid in a thumbnail: the reference draws none, and six by ten inside eighty by
         // fifty-four pixels would be a hatch rather than a grid.
         .style(graph_style(kind, 1, 1))
+        .lines(graph_lines(kind))
         .into()
     }
 
@@ -2120,9 +2122,18 @@ pub fn cpu_busy(bands: &[f32; 4]) -> f32 {
 
 /// What a processor ring holds: the load as the first band and the wait for I/O as the
 /// second, under [`Style::Lines`] a solid curve and a dashed line. The last two bands stay
-/// empty, and an empty band is not drawn.
+/// empty, and [`graph_lines`] leaves them out of the graph.
 fn cpu_lines(bands: &[f32; 4]) -> [f32; 4] {
     [cpu_busy(bands), bands[3], 0.0, 0.0]
+}
+
+/// How many of a kind's bands its graph draws under [`Style::Lines`]: the processor's two of
+/// [`cpu_lines`], every band of anything else.
+fn graph_lines(kind: Kind) -> usize {
+    match kind {
+        Kind::Cpu => 2,
+        _ => kind.bands().len(),
+    }
 }
 
 /// The style a device's graph is drawn in: a network card's and a disk's two directions as
@@ -2404,6 +2415,8 @@ mod tests {
         let bands = [0.25, 0.125, 0.125, 0.5];
         assert_eq!(cpu_busy(&bands), 0.5);
         assert_eq!(cpu_lines(&bands), [0.5, 0.5, 0.0, 0.0]);
+        assert_eq!(graph_lines(Kind::Cpu), 2);
+        assert_eq!(graph_lines(Kind::Network), Kind::Network.bands().len());
         assert!(matches!(
             graph_style(Kind::Cpu, 4, 4),
             Style::Lines { cols: 4, rows: 4 }
