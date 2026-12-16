@@ -445,8 +445,14 @@ mod tests {
             disk_kind("nvme0n1", Some(false), Some(true), None),
             DiskKind::Nvme
         );
-        assert_eq!(disk_kind("sda", Some(false), Some(true), None), DiskKind::Hdd);
-        assert_eq!(disk_kind("sda", Some(false), Some(false), None), DiskKind::Ssd);
+        assert_eq!(
+            disk_kind("sda", Some(false), Some(true), None),
+            DiskKind::Hdd
+        );
+        assert_eq!(
+            disk_kind("sda", Some(false), Some(false), None),
+            DiskKind::Ssd
+        );
         // A stick is removable first and whatever its bridge chip claims second.
         assert_eq!(
             disk_kind("sdb", Some(true), Some(true), None),

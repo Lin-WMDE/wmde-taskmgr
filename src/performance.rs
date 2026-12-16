@@ -496,8 +496,7 @@ impl Performance {
         let net_names: Vec<&str> = self.probe.nets().iter().map(|meter| &*meter.name).collect();
         // The lists are sorted by name, so hardware coming or going moves the devices after
         // it: the histories and the selection follow their device by name.
-        if !same_names(&self.disk_names, &disk_names) || !same_names(&self.net_names, &net_names)
-        {
+        if !same_names(&self.disk_names, &disk_names) || !same_names(&self.net_names, &net_names) {
             self.device = follow_device(
                 self.device,
                 (&self.disk_names, &disk_names),
@@ -2404,10 +2403,7 @@ mod tests {
             follow_device(Device::Network(0), none, (&nets, &["enp4s0"])),
             Device::Cpu
         );
-        assert_eq!(
-            follow_device(Device::Gpu(0), none, none),
-            Device::Gpu(0)
-        );
+        assert_eq!(follow_device(Device::Gpu(0), none, none), Device::Gpu(0));
     }
 
     /// Each device keeps its own history across a change of the list, and a device new to
@@ -2423,10 +2419,7 @@ mod tests {
             follow(vec![1, 2, 3], &old, &["nvme0n1", "sda", "sdb", "sdc"], || 0),
             [1, 2, 3, 0]
         );
-        assert_eq!(
-            follow(vec![5], &names(&["enp4s0"]), &["wlan0"], || 0),
-            [0]
-        );
+        assert_eq!(follow(vec![5], &names(&["enp4s0"]), &["wlan0"], || 0), [0]);
         // The first tick: nothing seen before, everything starts empty.
         assert_eq!(follow(Vec::new(), &[], &["sda"], || 0), [0]);
         assert!(same_names(&old, &["nvme0n1", "sda", "sdb"]));

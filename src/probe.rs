@@ -269,32 +269,31 @@ impl Probe {
                 pid,
                 stat.comm,
             );
-            match self.procs.get_mut(&pid).filter(|_| known.is_some()) {
-                Some(p) => identity.apply(p),
-                None => {
-                    let mut p = Process {
-                        pid,
-                        ppid: stat.ppid,
-                        uid: 0,
-                        starttime: stat.starttime,
-                        name: Box::default(),
-                        cmdline: Box::default(),
-                        session: None,
-                        app_of: None,
-                        threads: 0,
-                        rss: 0,
-                        data: 0,
-                        swap: 0,
-                        cpu: 0.0,
-                        disk: None,
-                        comm: Box::default(),
-                        prev_cpu: stat.cpu_ticks,
-                        prev_io: None,
-                        seen: 0,
-                    };
-                    identity.apply(&mut p);
-                    self.procs.insert(pid, p);
-                }
+            if let Some(p) = self.procs.get_mut(&pid).filter(|_| known.is_some()) {
+                identity.apply(p);
+            } else {
+                let mut p = Process {
+                    pid,
+                    ppid: stat.ppid,
+                    uid: 0,
+                    starttime: stat.starttime,
+                    name: Box::default(),
+                    cmdline: Box::default(),
+                    session: None,
+                    app_of: None,
+                    threads: 0,
+                    rss: 0,
+                    data: 0,
+                    swap: 0,
+                    cpu: 0.0,
+                    disk: None,
+                    comm: Box::default(),
+                    prev_cpu: stat.cpu_ticks,
+                    prev_io: None,
+                    seen: 0,
+                };
+                identity.apply(&mut p);
+                self.procs.insert(pid, p);
             }
         }
 
@@ -706,7 +705,10 @@ mod tests {
         // of the last letter behind.
         let whole = "резервне-копіювання.sh";
         let cut = &whole.as_bytes()[..15];
-        assert!(std::str::from_utf8(cut).is_err(), "the cut is inside a character");
+        assert!(
+            std::str::from_utf8(cut).is_err(),
+            "the cut is inside a character"
+        );
         let raw = stat_with(cut);
         let stat = parse_stat(&raw).expect("parses");
         assert_eq!(stat.comm, cut);
