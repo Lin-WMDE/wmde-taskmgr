@@ -413,7 +413,7 @@ impl Identity {
         let name = has_cmdline
             .then(|| full_name(comm, cmdline_buf))
             .flatten()
-            .unwrap_or_else(|| String::from_utf8_lossy(comm).into_owned());
+            .unwrap_or_else(|| comm_text(comm));
         Self {
             comm: comm.into(),
             name: name.into_boxed_str(),
@@ -583,6 +583,20 @@ fn parse_io(raw: &[u8]) -> [u64; 2] {
 
 /// Arguments are separated by NUL and the line usually ends with one; a trailing empty
 /// argument would otherwise leave a space at the end of every command line.
+/// `comm` as text, when there is no whole name to restore - a script's `argv[0]` is its
+/// interpreter, not the script. The kernel's cut can leave half a character at the end; that
+/// half is dropped rather than shown as a replacement mark. Anything else that is not UTF-8 is
+/// replaced.
+fn comm_text(comm: &[u8]) -> String {
+    match std::str::from_utf8(comm) {
+        Ok(text) => text.to_owned(),
+        Err(err) if err.error_len().is_none() => {
+            String::from_utf8_lossy(&comm[..err.valid_up_to()]).into_owned()
+        }
+        Err(_) => String::from_utf8_lossy(comm).into_owned(),
+    }
+}
+
 /// The whole name, when `comm` is a cut-down version of it.
 ///
 /// The kernel caps `comm` at `TASK_COMM_LEN` - sixteen bytes with the terminator, fifteen
@@ -718,6 +732,10 @@ mod tests {
             full_name(stat.comm, argv.as_bytes()).as_deref(),
             Some(whole)
         );
+        // A script's argv[0] is its interpreter: the cut name is all there is, without the
+        // half letter.
+        assert_eq!(comm_text(cut), "резервн");
+        assert_eq!(comm_text(b"wmde-comp"), "wmde-comp");
     }
 
     #[test]
@@ -727,6 +745,7 @@ mod tests {
         assert_eq!(stat.comm, b"\xff\xfe");
         assert_eq!(stat.starttime, 999);
         assert_eq!(full_name(stat.comm, b"\xff\xfe\0"), None);
+        assert_eq!(comm_text(stat.comm), "\u{fffd}\u{fffd}");
     }
 
     #[test]
