@@ -478,7 +478,7 @@ impl Performance {
         self.handles = Live::handles();
 
         let total = s.mem_total.max(1) as f32;
-        self.history[Kind::Cpu.index()].push(&s.cpu);
+        self.history[Kind::Cpu.index()].push(&cpu_lines(&s.cpu));
         self.history[Kind::Memory.index()].push(&[
             s.mem[0] as f32 / total,
             s.mem[1] as f32 / total,
@@ -601,7 +601,7 @@ impl Performance {
                 self.cores = (0..cores).map(|_| rings()).collect();
             }
             for (i, set) in self.cores.iter_mut().enumerate() {
-                set[Kind::Cpu.index()].push(&self.probe.cpu_cores()[i]);
+                set[Kind::Cpu.index()].push(&cpu_lines(&self.probe.cpu_cores()[i]));
             }
         } else {
             self.cores.clear();
@@ -1502,8 +1502,10 @@ impl Performance {
     /// how busy against how fast, and the three counts of things the kernel is holding open.
     fn facts_panel(&self) -> Element<'_, Message> {
         let spacing = cosmic::theme::spacing();
-        let busy: f32 = self.last.cpu.iter().sum();
+        let busy = cpu_busy(&self.last.cpu);
+        let iowait = self.last.cpu[3];
         let (processes, threads) = self.counts;
+        let color = self.colors.bands[Kind::Cpu.bands()[0] as usize].unwrap_or(Color::WHITE);
 
         // A step between the label and its figure. The reference makes the figure larger;
         // the stack has one interface size and four sizes reserved for headings, so the step
@@ -1524,7 +1526,17 @@ impl Performance {
                 .push(widget::text::caption(value).wrapping(Wrapping::None))
         };
 
-        let mut top = vec![pair(fl!("fact-utilization"), percent(busy))];
+        // The load and the wait for I/O carry a stretch of their line: the graph draws both,
+        // the load solid and the wait dashed, the way a network card's two directions are.
+        let legend = |label: String, value: String, dashed: bool| {
+            legend_pair(
+                label,
+                value,
+                LineSample { color, dashed },
+                spacing.space_xxs,
+            )
+        };
+        let mut top = vec![legend(fl!("fact-utilization"), percent(busy), false)];
         if let Some(khz) = self.speed_khz {
             top.push(pair(fl!("fact-speed"), gigahertz(khz)));
         }
@@ -1539,13 +1551,15 @@ impl Performance {
         let mut panel = widget::column::with_capacity(16)
             .spacing(spacing.space_xxs)
             .push(group(top));
-        // A row of its own: a third figure beside load and clock does not fit the column.
+        // A row of their own: a third figure beside load and clock does not fit the column.
+        let mut second = vec![legend(fl!("fact-iowait"), percent(iowait), true)];
         if let Some(celsius) = self.cpu_temperature {
-            panel = panel.push(group(vec![pair(
+            second.push(pair(
                 fl!("fact-temperature"),
                 fl!("temperature-c", value = format!("{celsius:.0}")),
-            )]));
+            ));
         }
+        panel = panel.push(group(second));
         let panel = panel
             .push(group(counts))
             .push(group(vec![pair(fl!("fact-uptime"), uptime())]));
@@ -1637,10 +1651,7 @@ impl Performance {
                                 set,
                                 1 + self.devices.len() + i,
                                 tile,
-                                Style::Curve {
-                                    cols: GRID_COLS,
-                                    rows: GRID_ROWS,
-                                },
+                                graph_style(Kind::Cpu, GRID_COLS, GRID_ROWS),
                                 None,
                             ))
                             .width(Length::FillPortion(1)),
@@ -1869,7 +1880,7 @@ impl Performance {
     fn reading(&self, device: Device) -> String {
         let s = &self.last;
         match device {
-            Device::Cpu => with_temperature(percent(s.cpu.iter().sum()), self.cpu_temperature),
+            Device::Cpu => with_temperature(percent(cpu_busy(&s.cpu)), self.cpu_temperature),
             Device::Memory => percent(s.mem[0] as f32 / s.mem_total.max(1) as f32),
             Device::Disk(i) => {
                 let meter = self.probe.disks().get(i);
@@ -2100,11 +2111,25 @@ fn gpu_panel<'a>(card: &'a Card, name: Option<&GpuName>) -> Element<'a, Message>
     panel.push(list).into()
 }
 
+/// The processor's load as the window draws and prints it: user, nice and system. The wait
+/// for I/O is idle time - the processor is free while a disk answers - and is not load.
+#[must_use]
+pub fn cpu_busy(bands: &[f32; 4]) -> f32 {
+    bands[0] + bands[1] + bands[2]
+}
+
+/// What a processor ring holds: the load as the first band and the wait for I/O as the
+/// second, under [`Style::Lines`] a solid curve and a dashed line. The last two bands stay
+/// empty, and an empty band is not drawn.
+fn cpu_lines(bands: &[f32; 4]) -> [f32; 4] {
+    [cpu_busy(bands), bands[3], 0.0, 0.0]
+}
+
 /// The style a device's graph is drawn in: a network card's and a disk's two directions as
-/// lines of their own - receive and read solid, send and write dashed; everything else as one
-/// curve.
+/// lines of their own - receive and read solid, send and write dashed - and the processor's
+/// load solid with its wait for I/O dashed ([`cpu_lines`]); everything else as one curve.
 fn graph_style(kind: Kind, cols: u16, rows: u16) -> Style {
-    if matches!(kind, Kind::Network | Kind::Disk) {
+    if matches!(kind, Kind::Network | Kind::Disk | Kind::Cpu) {
         Style::Lines { cols, rows }
     } else {
         Style::Curve { cols, rows }
@@ -2370,6 +2395,19 @@ mod tests {
         assert_eq!(valid(Device::Gpu(1), 0, 0, 1), Device::Cpu);
         // The two that are always there are never touched, whatever is plugged in.
         assert_eq!(valid(Device::Memory, 0, 0, 0), Device::Memory);
+    }
+
+    /// The processor's ring holds its load and its wait for I/O apart: iowait is idle time,
+    /// not load, and is drawn as a dashed line of its own.
+    #[test]
+    fn the_wait_for_io_is_not_load() {
+        let bands = [0.25, 0.125, 0.125, 0.5];
+        assert_eq!(cpu_busy(&bands), 0.5);
+        assert_eq!(cpu_lines(&bands), [0.5, 0.5, 0.0, 0.0]);
+        assert!(matches!(
+            graph_style(Kind::Cpu, 4, 4),
+            Style::Lines { cols: 4, rows: 4 }
+        ));
     }
 
     fn names(list: &[&str]) -> Vec<Box<str>> {

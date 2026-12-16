@@ -82,6 +82,7 @@ scope-login = { $account } - { $session }
 show-processes = Show processes
 
 fact-utilization = Utilization
+fact-iowait = Disk wait
 fact-speed = Speed
 fact-processes = Processes
 fact-threads = Threads

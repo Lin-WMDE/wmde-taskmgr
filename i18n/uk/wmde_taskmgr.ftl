@@ -80,6 +80,7 @@ scope-login = { $account } - { $session }
 show-processes = Показати процеси
 
 fact-utilization = Завантаження
+fact-iowait = Очікування диска
 fact-speed = Швидкість
 fact-processes = Процесів
 fact-threads = Потоків

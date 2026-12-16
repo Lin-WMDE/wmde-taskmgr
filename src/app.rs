@@ -274,7 +274,7 @@ impl App {
     fn publish_totals(&self) {
         let s = self.performance.last();
         crate::processes::set_totals(crate::processes::Totals {
-            cpu: s.cpu.iter().sum(),
+            cpu: crate::performance::cpu_busy(&s.cpu),
             memory: if s.mem_total > 0 {
                 s.mem[0] as f32 / s.mem_total as f32
             } else {
