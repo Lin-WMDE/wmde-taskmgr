@@ -81,16 +81,14 @@ pub enum Message {
     /// logind's list of logins, as it stands. Arrives on start and whenever one comes or
     /// goes, never on the tick: sessions change on the scale of people, not of seconds.
     Sessions(Vec<Session>),
-    /// The row clicked, together with the generation of the model it was clicked in.
+    /// The row clicked, left or right, together with the generation of the model it was
+    /// clicked in.
     ///
     /// An `Entity` is a slotmap key, and a fresh model hands out the very same keys in the
     /// same order. A click delivered in the same batch as a tick would otherwise resolve
-    /// against the model built by that tick and name a different process - which, one press
-    /// of "End task" later, is the wrong process killed.
+    /// against the model built by that tick and select a different process than the one
+    /// clicked.
     Select(u64, table::Entity),
-    /// The row right-clicked, under the same generation guard. Selects it, and makes it what
-    /// the context menu acts on.
-    Target(u64, table::Entity),
     /// The search box changed.
     Search(String),
     SearchClear,
@@ -101,10 +99,11 @@ pub enum Message {
     /// A tab in the title bar was picked.
     Tab(segmented_button::Entity),
     Sort(Column),
-    /// End the process the menu was opened over: [`App::target`], never a pid out of the menu
-    /// item. The menu is kept by its place in the widget tree, so once a tick has reordered
-    /// the rows its items belong to whatever row now stands there.
+    /// End the process the menu was opened over. The menu item carries it: an open menu keeps
+    /// the items it opened with, whatever a tick does to the rows meanwhile, and the selection
+    /// may have moved by the time an item is clicked.
     EndTask {
+        target: Selection,
         force: bool,
     },
     DismissError,
@@ -117,17 +116,16 @@ pub enum Message {
 ///
 /// The start time tells a recycled pid apart from the process that held it before.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Selection {
+pub struct Selection {
     pid: u32,
     starttime: u64,
 }
 
 impl Selection {
-    fn of(row: &Row, probe: &Probe) -> Option<Self> {
-        let pid = *row.pids.first()?;
+    fn of(row: &Row) -> Option<Self> {
         Some(Self {
-            pid,
-            starttime: probe.get(pid).map_or(0, |p| p.starttime),
+            pid: *row.pids.first()?,
+            starttime: row.starttime,
         })
     }
 
@@ -162,10 +160,6 @@ pub struct App {
     generation: u64,
     /// Which row is selected, by an identity that survives a rebuild.
     selection: Option<Selection>,
-    /// The process the context menu was opened over. Set by every right click, and cleared
-    /// by one the generation guard drops: the menu that click opened is then over a row this
-    /// copy cannot name, and it must not fall back on an earlier one.
-    target: Option<Selection>,
     error: Option<String>,
     performance: Performance,
     /// Read once: an account added while the window is open is vanishingly rare, and
@@ -194,10 +188,7 @@ impl App {
     /// Selects a row of the current model; the generation has been checked by the caller.
     fn select(&mut self, entity: table::Entity) {
         self.table.activate(entity);
-        self.selection = self
-            .table
-            .item(entity)
-            .and_then(|row| Selection::of(row, &self.probe));
+        self.selection = self.table.item(entity).and_then(Selection::of);
     }
 
     /// Rebuild the whole list from the last walk.
@@ -347,20 +338,23 @@ impl App {
 
         let table = widget::table(&self.table)
             .on_item_left_click(move |entity| Message::Select(generation, entity))
-            // Right click selects too, so the menu below always acts on the row it was
-            // opened over rather than on whatever was selected before.
-            .on_item_right_click(move |entity| Message::Target(generation, entity))
+            // Right click selects too, the way any list does. The menu does not lean on it:
+            // its items carry their own row.
+            .on_item_right_click(move |entity| Message::Select(generation, entity))
             .on_category_left_click(Message::Sort)
             .item_context(|row: &Row| {
-                row.is_task().then(|| {
-                    widget::menu::items(
-                        &HashMap::new(),
-                        vec![
-                            widget::menu::Item::Button(fl!("end-task"), None, Action::EndTask),
-                            widget::menu::Item::Button(fl!("kill-task"), None, Action::KillTask),
-                        ],
-                    )
-                })
+                let target = row.is_task().then(|| Selection::of(row)).flatten()?;
+                Some(widget::menu::items(
+                    &HashMap::new(),
+                    vec![
+                        widget::menu::Item::Button(fl!("end-task"), None, Action::EndTask(target)),
+                        widget::menu::Item::Button(
+                            fl!("kill-task"),
+                            None,
+                            Action::KillTask(target),
+                        ),
+                    ],
+                ))
             })
             // Without a spacing the scrollbar is drawn over the content: the table is laid
             // out across the whole width, and the last column ends up underneath the bar.
@@ -437,7 +431,6 @@ impl cosmic::Application for App {
             table: table::Model::new(Column::ALL.to_vec()),
             generation: 0,
             selection: None,
-            target: None,
             error: None,
             performance: Performance::new(),
             user_names: Names::load(),
@@ -540,14 +533,6 @@ impl cosmic::Application for App {
                 }
                 self.select(entity);
             }
-            Message::Target(generation, entity) => {
-                if generation != self.generation {
-                    self.target = None;
-                    return Task::none();
-                }
-                self.select(entity);
-                self.target = self.selection;
-            }
             Message::Search(text) => {
                 self.search = text;
                 self.rebuild();
@@ -595,19 +580,15 @@ impl cosmic::Application for App {
                 };
                 self.rebuild();
             }
-            Message::EndTask { force } => {
+            Message::EndTask { target, force } => {
                 // The start time is checked as well: the pid may have been handed to another
                 // process while the menu stood open.
-                self.error = match self.target {
-                    None => Some(fl!("task-menu-stale")),
-                    Some(target)
-                        if self.probe.get(target.pid).map(|p| p.starttime)
-                            != Some(target.starttime) =>
-                    {
+                self.error =
+                    if self.probe.get(target.pid).map(|p| p.starttime) == Some(target.starttime) {
+                        crate::processes::end(&[target.pid], force).err()
+                    } else {
                         Some(fl!("task-gone"))
-                    }
-                    Some(target) => crate::processes::end(&[target.pid], force).err(),
-                };
+                    };
             }
             Message::DismissError => self.error = None,
             Message::Performance(message) => {
@@ -675,9 +656,9 @@ fn valid(scope: Scope, logins: &[(String, Scope)]) -> Scope {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Action {
     /// `SIGTERM`: the application gets to close its windows and save.
-    EndTask,
+    EndTask(Selection),
     /// `SIGKILL`: it does not.
-    KillTask,
+    KillTask(Selection),
     /// Go to the process list, filtered to one row of the users page.
     Show(Whose),
 }
@@ -687,8 +668,14 @@ impl widget::menu::Action for Action {
 
     fn message(&self) -> Self::Message {
         match *self {
-            Self::EndTask => Message::EndTask { force: false },
-            Self::KillTask => Message::EndTask { force: true },
+            Self::EndTask(target) => Message::EndTask {
+                target,
+                force: false,
+            },
+            Self::KillTask(target) => Message::EndTask {
+                target,
+                force: true,
+            },
             Self::Show(whose) => Message::Show(whose),
         }
     }

@@ -178,6 +178,9 @@ pub struct Row {
     pub kind: Kind,
     /// Processes this row would end. Empty for a section heading.
     pub pids: Vec<u32>,
+    /// When the process of a process row started, which tells it apart from a later process
+    /// handed the same pid. Zero on the users page.
+    pub starttime: u64,
     name: String,
     /// The account on its own, without the process count the name carries. Kept for the scope
     /// control, which offers one entry per row of the users page.
@@ -231,6 +234,7 @@ impl Row {
         Self {
             kind: Kind::Process,
             pids: vec![p.pid],
+            starttime: p.starttime,
             name: p.name.to_string(),
             account: String::new(),
             session: String::new(),
@@ -299,6 +303,7 @@ impl Row {
             // fold they come out of is a HashMap.
             sort_pid: pids.iter().copied().min().unwrap_or(0),
             pids,
+            starttime: 0,
         }
     }
 
