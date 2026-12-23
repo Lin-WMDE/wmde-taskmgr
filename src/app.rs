@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use cosmic::app::{Core, Settings, Task};
-use cosmic::iced::{Length, Subscription};
+use cosmic::app::{Core, Settings, Task, WindowType};
+use cosmic::iced::{Length, Size, Subscription};
 use cosmic::prelude::*;
 use cosmic::widget::{self, dropdown, segmented_button, table};
 
@@ -394,8 +394,7 @@ impl cosmic::Application for App {
         &mut self.core
     }
 
-    fn init(mut core: Core, _flags: Self::Flags) -> (Self, Task<Self::Message>) {
-        core.window.title_bar = cosmic::app::TitleBar::Tabs;
+    fn init(core: Core, _flags: Self::Flags) -> (Self, Task<Self::Message>) {
         let mut tabs = segmented_button::ModelBuilder::default();
         for (label, page) in [
             (fl!("processes"), Page::Processes),
@@ -750,10 +749,9 @@ mod tests {
 }
 
 pub fn run() -> cosmic::iced::Result {
-    let settings = Settings::default().size_limits(
-        cosmic::iced::Limits::NONE
-            .min_width(360.0)
-            .min_height(180.0),
-    );
+    let settings = Settings::default().window_type(WindowType::tabs(
+        Size::new(1024.0, 768.0),
+        Size::new(360.0, 180.0),
+    ));
     cosmic::app::run::<App>(settings, ())
 }
