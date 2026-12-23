@@ -16,7 +16,8 @@ url="https://wmde.fun"
 license=('GPL-3.0-only')
 # runtime: wayland client (libcosmic winit/wayland). Vulkan is reached through dlopen,
 # so makepkg cannot see it in ldd - the loader and a driver come from wmde-desktop.
-depends=('glibc' 'gcc-libs' 'wayland')
+# noto-fonts: the toolkit embeds no fonts, the interface is drawn with Noto Sans.
+depends=('glibc' 'gcc-libs' 'noto-fonts' 'wayland')
 optdepends=('wmde-icons-base: WMDE icon theme')
 makedepends=('rust' 'cargo' 'just' 'git' 'wayland' 'clang' 'lld' 'pkgconf')
 source=("$pkgname::git+https://github.com/Lin-WMDE/wmde-taskmgr.git#branch=wmde")
