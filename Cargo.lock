@@ -6388,7 +6388,7 @@ dependencies = [
 
 [[package]]
 name = "wmde-taskmgr"
-version = "1.12.4"
+version = "1.12.5"
 dependencies = [
  "i18n-embed",
  "i18n-embed-fl",
